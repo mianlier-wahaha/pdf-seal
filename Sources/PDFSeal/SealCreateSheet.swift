@@ -213,11 +213,25 @@ struct SealCreateSheet: View {
         let threshold = 150.0 + tolerance   // 150...250
         let fade = 45.0
         for i in stride(from: 0, to: count, by: 4) {
-            let r = Double(p[i]), g = Double(p[i + 1]), b = Double(p[i + 2])
+            let a0 = Double(p[i + 3])
+            // 源图已透明的像素保持原样：预乘后 RGB≈0，whiteness 会算出 127.5 并被改成不透明黑块
+            if a0 < 8 { continue }
+            // 反预乘还原真实颜色，避免半透明边缘（抗锯齿）被误判成深色
+            let k = 255.0 / a0
+            let r = min(255, Double(p[i]) * k)
+            let g = min(255, Double(p[i + 1]) * k)
+            let b = min(255, Double(p[i + 2]) * k)
             let mn = min(r, g, b), mx = max(r, g, b)
             let whiteness = (mn + (255.0 - (mx - mn))) / 2
-            let alpha = max(0, min(255, ((threshold - whiteness) / fade * 255)))
-            p[i + 3] = UInt8(alpha)
+            let computed = max(0, min(255, ((threshold - whiteness) / fade * 255)))
+            let a1 = min(a0, computed)   // 绝不比源图更不透明
+            guard a1 < a0 else { continue }
+            // 同步缩放 RGB，保持预乘一致（否则半透明像素会发白/溢出）
+            let s = a1 / a0
+            p[i] = UInt8(Double(p[i]) * s)
+            p[i + 1] = UInt8(Double(p[i + 1]) * s)
+            p[i + 2] = UInt8(Double(p[i + 2]) * s)
+            p[i + 3] = UInt8(a1)
         }
         return ctx.makeImage()
     }
