@@ -306,18 +306,6 @@ extension DocumentStore {
         return files
     }
 
-    /// 各页单独序列化后的字节数（估算用）。
-    /// 每页新建单页 PDFDocument 再 dataRepresentation，代价高——请在后台线程调用。
-    func pageByteSizes() -> [Int] {
-        guard let d = document else { return [] }
-        return (0..<d.pageCount).map { i in
-            guard let p = d.page(at: i)?.copy() as? PDFPage else { return 0 }
-            let one = PDFDocument()
-            one.insert(p, at: 0)
-            return one.dataRepresentation()?.count ?? 0
-        }
-    }
-
     /// 把指定页写出为一个 PDF 文件（base-XX.pdf）
     private func writePages(_ indices: [Int], to directory: URL, baseName: String,
                             index: Int, digits: Int) -> URL? {
@@ -390,16 +378,6 @@ extension DocumentStore {
 
     // MARK: 转黑白（系统 Gray Tone Quartz 滤镜矢量转换，文字层原样保留）
 
-    /// 转黑白诊断日志（轻量常开）：复现「弹窗点不动」类问题时看 /tmp/mpdf_gray.log
-    func grayLog(_ msg: String) {
-        let line = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium) + " " + msg + "\n"
-        if let fh = FileHandle(forWritingAtPath: "/tmp/mpdf_gray.log") {
-            fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); fh.closeFile()
-        } else {
-            try? line.write(toFile: "/tmp/mpdf_gray.log", atomically: true, encoding: .utf8)
-        }
-    }
-
     /// 灰度结果文档：页面挪入活文档后仍引用来源文档的数据流，
     /// 必须持有防野指针（与 flattenRedactions 的 keepers 同一教训）。
     private static var grayPageKeepers: [PDFDocument] = []
@@ -425,15 +403,15 @@ extension DocumentStore {
             completion(0); return
         }
         grayLog("引擎启动 targets=\(targets.count) filter=\(filterURL.path)")
-        // 主线程快照（活文档只允许主线程访问），后台只操作快照副本
-        guard let data = d.dataRepresentation(), let work = PDFDocument(data: data) else {
+        // 主线程快照（活文档只允许主线程访问），后台只操作快照副本。
+        // nonisolated(unsafe)：work / filter 均为本闭包独占使用，不跨线程共享，仅为消除
+        // PDFKit / Quartz 未标注 Sendable 导致的保守告警。
+        guard let data = d.dataRepresentation(),
+              let work = PDFDocument(data: data) else {
             completion(0); return
         }
-        func displayed(_ page: PDFPage) -> CGSize {
-            let b = page.bounds(for: .mediaBox).size
-            let r = Int(page.rotation) % 360
-            return (r == 90 || r == 270) ? CGSize(width: b.height, height: b.width) : b
-        }
+        nonisolated(unsafe) let workDoc = work
+        nonisolated(unsafe) let grayFilter = filter
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // ⚠️ macOS 27 实测坑：beginPDFPage 的单页 kCGPDFContextMediaBox 被静默忽略，
             // 输出页一律继承 CGContext 创建时的 mediaBox（纯 CG 探针复现实锤）。
@@ -441,9 +419,9 @@ extension DocumentStore {
             var groupOrder: [(key: String, size: CGSize)] = []
             var groupMap: [String: [Int]] = [:]
             for i in targets {
-                guard let p = work.page(at: i) else { continue }
-                let size = displayed(p)
-                let key = String(format: "%.2fx%.2f", size.width, size.height)
+                guard let p = workDoc.page(at: i) else { continue }
+                let size = PageBox.displayedSize(p)
+                let key = PageBox.sizeKey(size)
                 if groupMap[key] == nil { groupOrder.append((key, size)) }
                 groupMap[key, default: []].append(i)
             }
@@ -457,10 +435,10 @@ extension DocumentStore {
                 var box = CGRect(origin: .zero, size: group.size)
                 guard let octx = CGContext(consumer: CGDataConsumer(data: md as CFMutableData)!,
                                            mediaBox: &box, nil) else { continue }
-                filter.apply(to: octx)
+                grayFilter.apply(to: octx)
                 for i in groupMap[group.key]! {
                     if isCancelled() { cancelled = true; break }
-                    guard let p = work.page(at: i) else { continue }
+                    guard let p = workDoc.page(at: i) else { continue }
                     // 上下文 mediaBox 即该组页面显示尺寸；PDFPage.draw 自动处理 /Rotate 与批注外观
                     octx.beginPDFPage(nil)
                     p.draw(with: .mediaBox, to: octx)
@@ -479,7 +457,7 @@ extension DocumentStore {
                 }
             }
             let resultCount = results.count
-            self?.grayLog("引擎转换结束 n=\(resultCount) cancelled=\(cancelled)")
+            grayLog("引擎转换结束 n=\(resultCount) cancelled=\(cancelled)")
             DispatchQueue.main.async { [weak self] in
                 guard let self, let live = self.document, !cancelled, resultCount > 0 else {
                     completion(0); return
@@ -494,7 +472,7 @@ extension DocumentStore {
                 self.hasPageEdits = true
                 self.isDirty = true
                 self.revision += 1
-                self.grayLog("引擎替换完成 \(resultCount) 页")
+                grayLog("引擎替换完成 \(resultCount) 页")
                 completion(resultCount)
             }
         }
@@ -511,31 +489,29 @@ func appContentWindow() -> NSWindow? {
     return NSApp.windows.first { $0.isVisible && $0.sheetParent == nil }
 }
 
-/// 诊断日志（常开轻量，/tmp/mpdf_dbg.log）：弹窗生命周期、点击、面板、CloseGuard 全打点
-func dbgLog(_ s: String) {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss.SSS"
-    let line = f.string(from: Date()) + " " + s + "\n"
-    let path = "/tmp/mpdf_dbg.log"
-    if let fh = FileHandle(forWritingAtPath: path) {
-        fh.seekToEndOfFile()
-        fh.write(line.data(using: .utf8)!)
-        fh.closeFile()
-    } else {
-        try? line.write(toFile: path, atomically: true, encoding: .utf8)
-    }
-}
+/// 诊断日志：见 Logging.swift（默认关闭，MPDF_LOG=1 打开）
 
-/// 非模态弹出文件面板（NSOpenPanel / NSSavePanel 通用，回调主线程）。
-/// ⚠️ macOS 26+ 上 sheet 开着时严禁 runModal()：模态会话与 SwiftUI sheet 冲突，
+/// 弹出文件面板（NSOpenPanel / NSSavePanel 通用，回调主线程），仅在用户确认后回调。
+///
+/// - Parameter attachToWindow: `true` = 优先作为 sheet 挂到文档窗口（无窗口时回退独立浮窗），
+///   用于「当前没有 SwiftUI sheet 打开」的场景（菜单触发的打开 / 另存为 / 导入印章）；
+///   `false`（默认）= 强制独立浮窗，**当前已有 SwiftUI sheet 时必须用这个**，
+///   否则 AppKit sheet 叠在 SwiftUI sheet 上会锁死事件流。
+///
+/// ⚠️ 任何情况下都严禁 runModal()：macOS 26+ 上模态会话与 SwiftUI sheet 冲突，
 /// 会把整个 App 事件流锁死（主线程停在模态等待、所有窗口点击无效，只能强退）。
 /// 旧注释「runModal 任何场景都可靠」在 macOS 27 实测失效，反向变成锁死元凶。
-/// begin() 是独立浮窗、不接管事件循环，任何嵌套场景都可靠。
-func presentPanel(_ panel: NSSavePanel, then go: @escaping () -> Void) {
-    dbgLog("presentPanel begin \(panel.className)")
-    panel.begin { resp in
+func presentPanel(_ panel: NSSavePanel, attachToWindow: Bool = false, then go: @escaping () -> Void) {
+    dbgLog("presentPanel begin \(panel.className) attach=\(attachToWindow)")
+    let cb: (NSApplication.ModalResponse) -> Void = { resp in
         dbgLog("presentPanel resp=\(resp.rawValue)")
         if resp == .OK { go() }
+    }
+    // ⚠️ 不能强解包 NSApp.mainWindow：启动期 / 无 key 窗口时为 nil → 崩溃
+    if attachToWindow, let win = appContentWindow() ?? NSApp.mainWindow {
+        panel.beginSheetModal(for: win, completionHandler: cb)
+    } else {
+        panel.begin(completionHandler: cb)
     }
 }
 

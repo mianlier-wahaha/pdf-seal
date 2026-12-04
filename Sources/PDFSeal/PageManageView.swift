@@ -1058,7 +1058,7 @@ struct InsertFromFileSheet: View {
                 // 右列：插入到（原文件）+ 位置
                 VStack(alignment: .leading, spacing: 14) {
                     Text(L("插入到（原文件）")).foregroundStyle(.secondary)
-                    Text("\(doc.displayName) · \(doc.pageCount) 页")
+                    Text("\(doc.displayName) · \(LF("%d 页", doc.pageCount))")
                         .font(.callout)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1163,7 +1163,7 @@ struct InsertFromClipboardSheet: View {
                 // 右列：插入位置
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L("插入到（原文件）")).foregroundStyle(.secondary)
-                    Text("\(doc.displayName) · \(doc.pageCount) 页")
+                    Text("\(doc.displayName) · \(LF("%d 页", doc.pageCount))")
                         .font(.callout)
                         .lineLimit(2)
                     if let f = fixedAt {
@@ -1237,7 +1237,7 @@ struct InterleaveSheet: View {
                 // 右列：插入到（原文件）
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L("插入到（原文件）")).foregroundStyle(.secondary)
-                    Text("\(doc.displayName) · \(doc.pageCount) 页")
+                    Text("\(doc.displayName) · \(LF("%d 页", doc.pageCount))")
                         .font(.callout)
                         .lineLimit(2)
                     Toggle(L("原文件倒序"), isOn: $targetReversed)
@@ -1431,7 +1431,7 @@ struct SplitSheet: View {
             }
 
             Text(LF("输出到原文件所在文件夹，文件名形如「%@-01.pdf」",
-                    doc.url?.deletingPathExtension().lastPathComponent ?? "文档"))
+                    doc.url?.deletingPathExtension().lastPathComponent ?? L("文档")))
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)   // 长文件名自动换行
@@ -1572,12 +1572,12 @@ struct GrayscaleSheet: View {
             HStack {
                 Spacer()
                 if running {
-                    Button(L("取消转换"), role: .cancel) { doc.grayLog("点击[取消转换]"); cancelBox.on = true }
+                    Button(L("取消转换"), role: .cancel) { grayLog("点击[取消转换]"); cancelBox.on = true }
                         .buttonStyle(DialogButtonStyle())
                 } else {
-                    Button(L("取消"), role: .cancel) { doc.grayLog("点击[取消]"); DispatchQueue.main.async { dismiss() } }.keyboardShortcut(.cancelAction)
+                    Button(L("取消"), role: .cancel) { grayLog("点击[取消]"); DispatchQueue.main.async { dismiss() } }.keyboardShortcut(.cancelAction)
                         .buttonStyle(DialogButtonStyle())
-                    Button(L("开始转换")) { doc.grayLog("点击[开始转换]"); start() }
+                    Button(L("开始转换")) { grayLog("点击[开始转换]"); start() }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(DialogButtonStyle(prominent: true))
                         .disabled(targets.isEmpty)
@@ -1587,13 +1587,13 @@ struct GrayscaleSheet: View {
         .padding(24)
         .frame(width: 480)
         .dialogCard()
-        .onAppear { doc.grayLog("弹窗打开 selected=\(selected.count) pages=\(doc.pageCount)") }
+        .onAppear { grayLog("弹窗打开 selected=\(selected.count) pages=\(doc.pageCount)") }
     }
 
     private func start() {
-        doc.grayLog("start() 进入")
+        grayLog("start() 进入")
         guard doc.document != nil, !running, !targets.isEmpty else {
-            doc.grayLog("start() 被 guard 拦截 doc!=nil:\(doc.document != nil) running:\(running) targets:\(targets.count)")
+            grayLog("start() 被 guard 拦截 doc!=nil:\(doc.document != nil) running:\(running) targets:\(targets.count)")
             errorText = L("当前状态无法开始转换")
             return
         }
@@ -1608,7 +1608,7 @@ struct GrayscaleSheet: View {
             },
             isCancelled: { cancelBox.on },
             completion: { n in
-                doc.grayLog("completion n=\(n) cancelled=\(cancelBox.on)")
+                grayLog("completion n=\(n) cancelled=\(cancelBox.on)")
                 running = false
                 if n > 0 {
                     // 先收 sheet，再延迟回写父视图状态，避免展示系统在收起瞬间被父子状态更新打架

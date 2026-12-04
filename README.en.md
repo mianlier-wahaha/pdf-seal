@@ -19,12 +19,11 @@ A lightweight native macOS PDF toolbox (formerly "PDF Seal") with four sections:
   - When the ratios exceed 100%, multiple seal copies tile automatically along the seam
 - **Last-page inset**: the last-page slice is inset toward the page center by 1/3 of the seal width, matching real-world stamping
 - Per-page **delete / restore** of seam slices (context menu)
-- Adjustable overall opacity
 
 ### Body Stamps
 - Click anywhere on a page to place a stamp; add as many as you need
 - Select a stamp to reveal the control frame: drag to move, bottom-right handle to resize
-- **Rotation**: ↺ / ↻ buttons (15° steps, hold ⌥ for 1° fine steps) + a 0–180° slider with live preview
+- **Rotation**: a 0–180° slider with live preview (0° centered; drag right for clockwise, left for counter-clockwise)
 - Every stamp instance **locks in the seal used at creation time** — switching the library selection never affects placed stamps
 - Per-page **delete / restore** (context menu)
 - `⌘Z` / `Ctrl+Z` undoes the last move / resize
@@ -41,9 +40,9 @@ A lightweight native macOS PDF toolbox (formerly "PDF Seal") with four sections:
 - **Drag to reorder** seals, or reorder with ↑ / ↓ keys; library column width adjustable (150–420pt)
 - Context-menu rename; library persists across launches
 
-### Merge & Convert ("Tools" menu / workspace hub shortcuts)
+### Merge & Create ("File" menu / workspace hub shortcuts)
 - **Merge files**: add multiple / drag in / drag to reorder; page size: keep original or unify (A3/A4/A5/B5/Letter presets or custom W×H in cm, portrait/landscape); the save folder defaults to the first file's directory and can be changed via "Browse…"; applying writes directly without a save panel — duplicate names are auto-suffixed (merged 2, merged 3…)
-- **Convert PDF**: blank pages (preset size + orientation + count), from images / clipboard / files, from Word / Excel / PowerPoint (via Office), batch conversion of multiple PDFs; results open in a new tab automatically
+- **Create PDF**: from images, from clipboard; results open in a new tab automatically
 
 ### Preview & Files
 - Multi-tab workspace: open several PDFs at once; drag tabs to reorder, × to close; unsaved tabs show a dot marker and confirm before closing

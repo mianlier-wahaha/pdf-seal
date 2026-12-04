@@ -5,6 +5,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,13 +17,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Ensure icon source exists
+        run: |
+          # scripts/AppIcon_1024.png 必须入库（.gitignore 已不再忽略它），否则构建必失败
+          if [ ! -f scripts/AppIcon_1024.png ]; then
+            echo "!! 缺 scripts/AppIcon_1024.png（图标源未入库）" >&2
+            exit 1
+          fi
+
       - name: Build & package
-        run: ./scripts/make_app.sh
+        run: ./scripts/make_app.sh --no-install
 
       - name: Verify bundle version matches tag
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          PLIST="release/PDF骑缝章.app/Contents/Info.plist"
+          PLIST="release/mPDF.app/Contents/Info.plist"
           VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
           echo "tag=$TAG bundle=$VER"
           [ "$TAG" = "$VER" ] || { echo "版本不一致：tag v$TAG vs bundle $VER"; exit 1; }
@@ -32,12 +41,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # GitHub 会剥掉附件名中的非 ASCII 字符，故用 ASCII 安全名上传
+          # 附件名用 ASCII 安全名（GitHub 会剥掉非 ASCII 字符）
           mkdir -p release/upload
-          cp "release/PDF骑缝章.zip" "release/upload/PDF-Seal.zip"
-          cp "release/PDF骑缝章.dmg" "release/upload/PDF-Seal.dmg"
+          cp "release/mPDF.zip" "release/upload/mPDF.zip"
+          cp "release/mPDF.dmg" "release/upload/mPDF.dmg"
           gh release delete "$TAG" --yes --cleanup-tag false || true
           gh release create "$TAG" \
             --title "$TAG" \
             --generate-notes \
-            "release/upload/PDF-Seal.zip" "release/upload/PDF-Seal.dmg"
+            "release/upload/mPDF.zip" "release/upload/mPDF.dmg"

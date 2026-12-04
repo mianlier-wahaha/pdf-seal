@@ -6,12 +6,42 @@ public enum SealError: LocalizedError {
     case cannotOpenInput
     case cannotCreateContext(String)
     case badSealImage
+    case pageUnreadable(Int)
+    case sealImageMissing(Int)
+    case pageLost(Int)
+    case pageCountMismatch(expected: Int, got: Int)
 
     public var errorDescription: String? {
         switch self {
         case .cannotOpenInput: return "无法打开输入 PDF（可能已加密或损坏）"
         case .cannotCreateContext(let stage): return "无法创建输出 PDF（\(stage)）"
         case .badSealImage: return "印章图片无效"
+        case .pageUnreadable(let p): return "第 \(p) 页读取失败，已中止以免输出缺页"
+        case .sealImageMissing(let k): return "第 \(k) 枚章的图缺失，已中止以免输出缺章"
+        case .pageLost(let p): return "第 \(p) 页合并失败，已中止以免输出缺页"
+        case .pageCountMismatch(let e, let g): return "页数不一致（应为 \(e) 页，实得 \(g) 页），已中止"
+        }
+    }
+
+    /// 本地化键（中文原文，%d / %@ 占位）与格式参数。
+    /// SealCore 是纯算法库、不依赖 UI 层词典，故只暴露键与参数，由 UI 层用 LF() 取当前语言文案。
+    /// `errorDescription` 保留给 CLI / 日志使用。
+    public var localization: (key: String, args: [CVarArg]) {
+        switch self {
+        case .cannotOpenInput:
+            return ("无法打开输入 PDF（可能已加密或损坏）", [])
+        case .cannotCreateContext(let stage):
+            return ("无法创建输出 PDF（%@）", [stage])
+        case .badSealImage:
+            return ("印章图片无效", [])
+        case .pageUnreadable(let p):
+            return ("第 %d 页读取失败，已中止以免输出缺页", [p])
+        case .sealImageMissing(let k):
+            return ("第 %d 枚章的图缺失，已中止以免输出缺章", [k])
+        case .pageLost(let p):
+            return ("第 %d 页合并失败，已中止以免输出缺页", [p])
+        case .pageCountMismatch(let e, let g):
+            return ("页数不一致（应为 %d 页，实得 %d 页），已中止", [e, g])
         }
     }
 }
@@ -45,23 +75,15 @@ public enum PDFExporter {
 
         struct PageMeta {
             let index: Int          // 0-based 原始页码
-            let angle: CGFloat
+            let angle: Int          // 归一化旋转角 0/90/180/270
             let size: CGSize        // 显示尺寸
             let mb: CGRect
         }
         var metas: [PageMeta] = []
         for i in 0..<pageCount {
-            guard let page = doc.page(at: i + 1) else { continue }
-            let mb = page.getBoxRect(.mediaBox)
-            let rot = Int(page.rotationAngle) % 360
-            let angle: CGFloat
-            let size: CGSize
-            switch rot {
-            case 90, -270: angle = 90; size = CGSize(width: mb.height, height: mb.width)
-            case 180, -180: angle = 180; size = mb.size
-            case 270, -90: angle = 270; size = CGSize(width: mb.height, height: mb.width)
-            default: angle = 0; size = mb.size
-            }
+            // ⭐ 不再静默 continue：缺页即抛错，避免输出少页而用户无感知
+            guard let page = doc.page(at: i + 1) else { throw SealError.pageUnreadable(i + 1) }
+            let (angle, size, mb) = PageBox.rotationAndSize(of: page)
             metas.append(PageMeta(index: i, angle: angle, size: size, mb: mb))
         }
 
@@ -70,10 +92,12 @@ public enum PDFExporter {
 
         // 按显示尺寸分组（组内保持页序）
         var groups: [String: [PageMeta]] = [:]
-        for m in metas { groups[sizeKey(m.size), default: []].append(m) }
+        for m in metas { groups[PageBox.sizeKey(m.size), default: []].append(m) }
 
-        // 临时组文件放到输出文件同目录（/var/folders 临时目录在本机存在被即时回收的异常）
-        let tmpDir = output.deletingLastPathComponent()
+        // 临时组文件优先放输出文件同目录（/var/folders 临时目录在本机曾有被即时回收的异常）；
+        // 输出目录不可写（如 macOS TCC 拒绝 → errno=1 EPERM，App 重装后签名变化会使
+        // 「完全磁盘访问」授权静默失效）时，回退到 App 自身临时目录（无需任何授权）。
+        let primaryDir = output.deletingLastPathComponent()
         let tmpPrefix = ".pdfseal-tmp-\(UUID().uuidString)-"
         var staleCleanup: [URL] = []
         defer {
@@ -82,13 +106,24 @@ public enum PDFExporter {
 
         var groupFiles: [String: URL] = [:]
         for (key, pages) in groups {
-            let fileURL = tmpDir.appendingPathComponent("\(tmpPrefix)\(key).pdf")
-            staleCleanup.append(fileURL)
             guard let first = pages.first else { continue }
-            var mediaBox = CGRect(origin: .zero, size: first.size)
-            guard let ctx = CGContext(fileURL as CFURL, mediaBox: &mediaBox, nil) else {
-                throw SealError.cannotCreateContext("group ctx \(fileURL.lastPathComponent) errno=\(errno)")
+            var fileURL: URL?
+            var groupCtx: CGContext?
+            var lastAttempt = ""
+            for dir in [primaryDir, URL(fileURLWithPath: NSTemporaryDirectory())] {
+                let candidate = dir.appendingPathComponent("\(tmpPrefix)\(key).pdf")
+                var mb = CGRect(origin: .zero, size: first.size)
+                if let c = CGContext(candidate as CFURL, mediaBox: &mb, nil) {
+                    fileURL = candidate
+                    groupCtx = c
+                    break
+                }
+                lastAttempt = "\(dir.path) errno=\(errno)"
             }
+            guard let url = fileURL, let ctx = groupCtx else {
+                throw SealError.cannotCreateContext("group ctx 两个目录均失败：\(lastAttempt)")
+            }
+            staleCleanup.append(url)
             for m in pages {
                 ctx.beginPDFPage(nil)
                 if let kitPage = kitDoc?.page(at: m.index), !kitPage.annotations.isEmpty {
@@ -98,16 +133,7 @@ public enum PDFExporter {
                 } else {
                     // 原页内容：显示空间 → 原始用户空间
                     ctx.saveGState()
-                    switch m.angle {
-                    case 90:
-                        ctx.concatenate(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: m.mb.width))
-                    case 180:
-                        ctx.concatenate(CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: m.mb.width, ty: m.mb.height))
-                    case 270:
-                        ctx.concatenate(CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: m.mb.height, ty: 0))
-                    default:
-                        break
-                    }
+                    PageBox.applyDisplayTransform(angle: m.angle, mediaBox: m.mb, in: ctx)
                     if let page = doc.page(at: m.index + 1) {
                         ctx.drawPDFPage(page)
                     }
@@ -121,7 +147,8 @@ public enum PDFExporter {
                 }
 
                 for pl in (byPage[m.index] ?? []).sorted(by: { $0.source.minX < $1.source.minX }) {
-                    guard let sealImg = seals[pl.sealKey] else { continue }
+                    // ⭐ 章图缺失不再静默跳过：缺章会让用户以为已盖章成功
+                    guard let sealImg = seals[pl.sealKey] else { throw SealError.sealImageMissing(pl.sealKey) }
                     drawPlacement(pl, seal: sealImg, in: ctx)
                 }
                 ctx.endPDFPage()
@@ -135,22 +162,24 @@ public enum PDFExporter {
         var groupDocs: [String: PDFDocument] = [:]
         var counters: [String: Int] = [:]
         for (key, fileURL) in groupFiles {
-            if let d = PDFDocument(url: fileURL) { groupDocs[key] = d }
+            // ⭐ 分组文档打不开不再静默跳过（会缺整组尺寸的页）
+            guard let d = PDFDocument(url: fileURL) else { throw SealError.cannotCreateContext("group readback \(key)") }
+            groupDocs[key] = d
         }
         for m in metas {
-            let key = sizeKey(m.size)
-            guard let d = groupDocs[key] else { continue }
+            let key = PageBox.sizeKey(m.size)
+            guard let d = groupDocs[key] else { throw SealError.pageLost(m.index + 1) }
             let idx = counters[key, default: 0]
             counters[key] = idx + 1
-            if let page = d.page(at: idx) {
-                merged.insert(page, at: merged.pageCount)
-            }
+            guard let page = d.page(at: idx) else { throw SealError.pageLost(m.index + 1) }
+            merged.insert(page, at: merged.pageCount)
+        }
+        guard merged.pageCount == metas.count else {
+            throw SealError.pageCountMismatch(expected: metas.count, got: merged.pageCount)
         }
         guard let data = merged.dataRepresentation() else { throw SealError.cannotCreateContext("merge dataRepresentation") }
         try data.write(to: output, options: .atomic)
     }
-
-    private static func sizeKey(_ s: CGSize) -> String { "\(Int(s.width))x\(Int(s.height))" }
 
     /// 绘制单枚贴片（供 SealTool 验证复用）
     public static func drawPlacement(_ pl: StampPlacement, seal: CGImage, in ctx: CGContext) {

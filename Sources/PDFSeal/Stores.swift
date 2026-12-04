@@ -5,17 +5,6 @@ import SealCore
 
 // MARK: - 文档
 
-/// 后台写盘专用诊断：直接追加一行到 /tmp/mpdf_diag.log。
-/// AnnotationPDFView.diag 的环形缓冲只在主线程安全，后台保存线程用本函数。
-func saveDiag(_ s: String) {
-    let line = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium) + " " + s + "\n"
-    if let fh = FileHandle(forWritingAtPath: "/tmp/mpdf_diag.log") {
-        fh.seekToEndOfFile()
-        fh.write(line.data(using: .utf8)!)
-        fh.closeFile()
-    }
-}
-
 @MainActor
 final class DocumentStore: ObservableObject {
     /// 「隐藏」批注的标记（userName）：保存/另存为时据此把遮盖块压平进页面内容
@@ -43,7 +32,14 @@ final class DocumentStore: ObservableObject {
     @Published private(set) var canRedoPageEdit = false
     private var pageUndoStack: [PageEditSnapshot] = []
     private var pageRedoStack: [PageEditSnapshot] = []
-    private let maxPageUndoDepth = 30
+    /// 撤销深度上限：按页数自适应。
+    /// 快照是逐页 p.copy() 深拷贝整本，500 页扫描件撤销 30 次 ≈ 30 份整本内存 → 内存暴涨。
+    /// 改为「总页数预算」：深度 = clamp(预算页数 / 当前页数, 3, 30)。
+    private let pageUndoBudgetPages = 3000
+    private var maxPageUndoDepth: Int {
+        let pages = max(pageSizes.count, 1)
+        return min(30, max(3, pageUndoBudgetPages / pages))
+    }
 
     /// 三路全局时间线（批注/章/页面）取最近者回退用
     var lastPageUndoTime: Date? { pageUndoStack.last?.time }
@@ -120,7 +116,7 @@ final class DocumentStore: ObservableObject {
         canRedoPageEdit = !pageRedoStack.isEmpty
     }
 
-    var displayName: String { url?.lastPathComponent ?? "未打开文件" }
+    var displayName: String { url?.lastPathComponent ?? L("未打开文件") }
     var pageCount: Int { pageSizes.count }
 
     func load(_ url: URL) {
@@ -130,6 +126,9 @@ final class DocumentStore: ObservableObject {
         guard let d = PDFDocument(url: url), d.pageCount > 0 else {
             loadError = L("无法打开 PDF（可能已加密或损坏）"); return
         }
+        // ⭐ 换文档前清掉旧文档的批注撤销栈：Entry 强引用 PDFAnnotation（泄漏），
+        //   且键是 ObjectIdentifier（地址复用会让旧批注套到新文档上）
+        if let old = document { AnnotationUndoStack.shared.clear(document: old) }
         self.url = url
         document = d
         pageSizes = (0..<d.pageCount).map {
@@ -139,33 +138,30 @@ final class DocumentStore: ObservableObject {
         loadError = nil
         pageIDs = (0..<d.pageCount).map { _ in UUID() }
         hasPageEdits = false
-        isDirty = false
-        clearPageUndoHistory()
-    }
-
-    /// 关闭当前文档
-    func close() {
-        document = nil
-        url = nil
-        pageSizes = []
-        loadError = nil
-        pageIDs = []
-        hasPageEdits = false
+        hasAnnotationEdits = false
         isDirty = false
         clearPageUndoHistory()
     }
 
     // MARK: 隐藏（redact）批注落盘压平
 
-    /// 写盘：含「隐藏」批注的页面在落盘时压平——遮盖块烘焙进页面内容、注释层不再携带，
-    /// 其余批注原样保留。内存中的文档不受影响（仍可撤销/继续编辑）。
-    /// 可传 onProgress 驱动后台保存进度条。
-    func writeFlattened(to url: URL, onProgress: ((Double) -> Void)? = nil) -> Bool {
-        guard let d = document else { return false }
-        // ⭐ 快照必须在调用（主）线程生成：PDFKit 非线程安全，活文档只允许主线程访问；
-        //   后台写盘只操作快照副本。
-        guard let data = d.dataRepresentation() else { return false }
-        return Self.writeSnapshot(data, to: url, onProgress: onProgress)
+    /// 原子提交：把已写好的临时文件替换到目标位置。
+    /// 目标存在 → `replaceItemAt`（原子替换，失败时目标保持原样）；不存在 → `moveItem`。
+    /// ⭐ 严禁「先 removeItem(target) 再写」：写失败（磁盘满 / 权限 / TCC 拒绝）时
+    ///   目标文件已被删除且无备份，用户数据直接丢失。
+    nonisolated static func commitAtomically(_ temp: URL, to target: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: target.path) {
+            _ = try fm.replaceItemAt(target, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: target)
+        }
+    }
+
+    /// 同目录临时文件路径（与 target 同一卷，保证 replaceItemAt 可原子替换）
+    nonisolated static func siblingTemp(for target: URL, tag: String) -> URL {
+        target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.deletingPathExtension().lastPathComponent).\(tag)-\(UUID().uuidString).pdf")
     }
 
     /// 从内存快照写盘（快照由调用方在主线程生成；本函数可在后台线程执行）。
@@ -233,7 +229,7 @@ final class DocumentStore: ObservableObject {
             ctx.beginPDFPage(nil)
             page.draw(with: .mediaBox, to: ctx)
             for r in redacts {
-                ctx.setFillColor((r.color ?? .black).cgColor)
+                ctx.setFillColor(r.color.cgColor)
                 ctx.fill(r.bounds)
             }
             ctx.endPDFPage()
@@ -306,17 +302,6 @@ final class SealStore: ObservableObject {
         if let data = try? JSONEncoder().encode(seals) {
             try? data.write(to: manifestURL, options: .atomic)
         }
-    }
-
-    func importSeal(from url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let img = NSImage(contentsOf: url),
-              let cg = cgPixel(img) else {
-            importError = L("无法读取图片，请使用 PNG/JPG"); return
-        }
-        let name = url.deletingPathExtension().lastPathComponent
-        addProcessedSeal(name: name.isEmpty ? "印章" : name, cgImage: cg)
     }
 
     /// 新建图章对话框「创建」：保存处理好的章图并入库
@@ -491,6 +476,21 @@ struct QifengInstance: Identifiable, Equatable {
         let e = min(max(rangeEnd, s), total)
         return (s - 1)...(e - 1)
     }
+
+    /// 由本实例生成渲染/导出用的 QifengConfig。
+    /// 预览（PreviewPagesView）、编辑页幽灵层（StampPlanner）、导出三处共用，避免参数映射漂移。
+    func makeConfig(pageCount: Int) -> QifengConfig {
+        var c = QifengConfig()
+        c.edge = edge
+        c.range = effectiveRange(pageCount: pageCount)
+        c.sizeRatio = CGFloat(size)
+        c.offset = CGFloat(offset)
+        c.firstPageLarger = firstPageLarger
+        c.firstPageRatio = CGFloat(firstPageRatio)
+        c.middleRatioEnabled = middleRatioEnabled
+        c.middleRatio = CGFloat(middleRatio)
+        return c
+    }
 }
 
 @MainActor
@@ -636,18 +636,6 @@ final class StampSettings: ObservableObject {
     }
 
     private(set) var pageCount = 0
-
-    /// 关闭文档后清空所有盖章状态
-    func clearDocumentState() {
-        pageCount = 0
-        qifengStamps = []
-        fullStamps = []
-        selectedFullStampIDs = []
-        primaryID = nil
-        undoEntries = []
-        redoEntries = []
-        UndoCenter.shared.refresh()
-    }
 
     /// 页面管理操作后同步页数（不清空章实例，与 syncPageCount 不同）
     func setPageCount(_ n: Int) { pageCount = max(n, 0) }
@@ -839,15 +827,6 @@ final class StampSettings: ObservableObject {
         guard let pid = primaryID else { return nil }
         return fullStamps.first { $0.id == pid }
     }
-
-    /// 主选中章在 fullStamps 中的下标（按添加顺序，0-based）。
-    var selectedIndex: Int {
-        guard let pid = primaryID, let i = fullStamps.firstIndex(where: { $0.id == pid }) else { return 0 }
-        return i
-    }
-
-    /// 当前选中的章数量
-    var selectedCount: Int { selectedFullStampIDs.count }
 
     // MARK: - 多选操作
 

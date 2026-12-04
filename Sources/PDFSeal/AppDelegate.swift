@@ -29,29 +29,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingOpenURL = nil
             workspace.openURL(pending)
         }
+#if DEBUG
+        // ⚠️ 以下调试探针仅 DEBUG 编译：会开窗 / 注入 CGEvent / NSApp.activate / NSApp.terminate，
+        //   绝不能随发布版出货（误触参数即杀 App）。
+        installDebugProbesIfNeeded()
+#endif
+    }
+
+#if DEBUG
+    private func installDebugProbesIfNeeded() {
+        let args = ProcessInfo.processInfo.arguments
+        let env = ProcessInfo.processInfo.environment
         // 临时 UITEST：打字链路实测 harness
-        if ProcessInfo.processInfo.environment["MPDF_UITEST"] != nil
-            || ProcessInfo.processInfo.arguments.contains("--uitest") {
+        if env["MPDF_UITEST"] != nil || args.contains("--uitest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 AnnotationPDFView.runUITestHarness()
             }
         }
         // 临时探针：真实环境事件派发实证（自动开 PDF → 编辑页 → 被动探针）
-        if ProcessInfo.processInfo.arguments.contains("--probe") {
+        if args.contains("--probe") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                if let pdf = ProcessInfo.processInfo.arguments.first(where: { $0.hasSuffix(".pdf") }) {
+                if let pdf = args.first(where: { $0.hasSuffix(".pdf") }) {
                     MainActor.assumeIsolated { self.openDocument(at: URL(fileURLWithPath: pdf)) }
                 }
             }
         }
         // 临时探针：裸窗口基准 bench
-        if ProcessInfo.processInfo.arguments.contains("--probebench") {
+        if args.contains("--probebench") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 AnnotationPDFView.runCursorScrollProbe()
             }
         }
         // 临时探针：窗口红X关闭拦截链路实证（开 PDF → 置脏 → performClose）
-        if ProcessInfo.processInfo.arguments.contains("--probe-close") {
+        if args.contains("--probe-close") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 MainActor.assumeIsolated {
                     self?.openDocument(at: URL(fileURLWithPath: "/tmp/mpdf_test.pdf"))
@@ -87,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+#endif
 
     private func installIfNeeded() {
         // 监听器必须同时具备 workspace 引用且尚未安装，才安装一次；重复调用为无操作。
@@ -298,6 +309,8 @@ final class CloseGuard: NSObject, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         uitestLog("[CLOSE-GUARD] windowShouldClose fired")
+        // 用户已在确认弹窗里点「确认」：本次关闭直接放行（不重复弹窗）
+        if consumeCloseAllowance(for: sender) { return true }
         guard let ws = AppDelegate.workspaceRef,
               ws.sessions.contains(where: { $0.doc.isDirty }) else {
             uitestLog("[CLOSE-GUARD] guard passed (no dirty), close allowed")
@@ -310,11 +323,24 @@ final class CloseGuard: NSObject, NSWindowDelegate {
         alert.addButton(withTitle: L("确认"))
         alert.beginSheetModal(for: sender) { resp in
             if resp == .alertSecondButtonReturn {
-                for s in ws.sessions { s.doc.isDirty = false }
+                // ⭐ 只放行本次关闭：不能清掉所有标签的脏标记。
+                // 原实现 for s in ws.sessions { s.doc.isDirty = false } 会静默解除其它标签的
+                // 「未保存」保护——多标签下关一个窗口/退出后丢失其它标签的改动。
+                // 改用一次性放行令牌：sender.close() 会再次触发 windowShouldClose，凭令牌直接放行。
+                CloseGuard.shared.allowCloseOnce(for: sender)
                 sender.close()
             }
         }
         return false
+    }
+
+    /// 一次性关闭放行令牌（窗口对象弱引用，窗口释放后自动清空）
+    private let closeAllowed = NSHashTable<NSWindow>.weakObjects()
+    private func allowCloseOnce(for window: NSWindow) { closeAllowed.add(window) }
+    private func consumeCloseAllowance(for window: NSWindow) -> Bool {
+        guard closeAllowed.contains(window) else { return false }
+        closeAllowed.remove(window)
+        return true
     }
 
     // 转发 SwiftUI 原有 window delegate 的方法，避免覆盖原生行为

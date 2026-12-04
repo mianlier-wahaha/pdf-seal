@@ -169,7 +169,7 @@ do {
             report("✗ 注释压平：文档无法打开"); exit(1)
         }
         for idx in [0, 2] {
-            guard let sp = srcDoc.page(at: idx), let op = outDoc.page(at: idx) else {
+            guard let sp = srcDoc.page(at: idx), outDoc.page(at: idx) != nil else {
                 report("✗ 注释压平 p\(idx+1)：页缺失"); exit(1)
             }
             let disp = PageBox.displayedSize(sp)

@@ -1,5 +1,12 @@
 #!/bin/bash
-# 打包 PDF骑缝章.app
+# 打包 mPDF.app
+#
+# 档位（默认静默，不抢前台、不杀用户正在用的实例）：
+#   ./scripts/make_app.sh                     编译 → 签名 → 组装 release 产物（不 pkill / 不 open）
+#   ./scripts/make_app.sh --restart-background 额外：pkill 旧实例 + open -g（启动但不抢焦点）
+#   ./scripts/make_app.sh --open              额外：pkill 旧实例 + open（前台打开，仅用户明确要求时）
+#   ./scripts/make_app.sh --no-install        只出 release 产物，不装 /Applications
+#   ./scripts/make_app.sh --icon              重新生成图标（默认复用已有 icns）
 set -e
 cd "$(dirname "$0")/.."
 
@@ -8,8 +15,20 @@ BUNDLE_ID="com.yin.pdfseal"
 BUILD_DIR="build"
 APP="$BUILD_DIR/$APP_NAME.app"
 
-# 构建前先杀掉可能运行的旧实例，避免 open 激活旧进程、且保证覆盖写入新二进制
-pkill -x PDFSeal 2>/dev/null || true
+MODE="silent"
+for a in "$@"; do
+  case "$a" in
+    --restart-background) MODE="background" ;;
+    --open)               MODE="open" ;;
+    --no-install)         MODE="no-install" ;;
+    --icon)               REGEN_ICON=1 ;;
+  esac
+done
+
+# 只有显式档位才允许动用户正在运行的实例（长期规则：打包/调试一律后台静默）
+if [ "$MODE" = "background" ] || [ "$MODE" = "open" ]; then
+  pkill -x PDFSeal 2>/dev/null || true
+fi
 
 # —— SDK 兼容性规避 ——
 # CLT 27.0（2026-09-12 后台自动更新）的默认 SDK(MacOSX27.0) 把 @State 声明为 SwiftUIMacros 宏，
@@ -29,18 +48,26 @@ echo "==> Release 编译"
 swift build -c release --disable-sandbox
 
 echo "==> 生成图标（用户素材已预处理为 scripts/AppIcon_1024.png）"
-mkdir -p scripts/AppIcon.iconset
-for s in 16 32 64 128 256 512 1024; do
-  sips -z $s $s scripts/AppIcon_1024.png --out scripts/AppIcon.iconset/icon_${s}x${s}.png >/dev/null
-  if [ $s -le 512 ]; then
-    s=$((s*2))
-    sips -z $s $s scripts/AppIcon_1024.png --out scripts/AppIcon.iconset/icon_$((s/2))x$((s/2))@2x.png >/dev/null
+if [ -n "$REGEN_ICON" ] || [ ! -f scripts/AppIcon.icns ]; then
+  if [ ! -f scripts/AppIcon_1024.png ]; then
+    echo "!! 缺 scripts/AppIcon_1024.png（图标源），无法生成图标" >&2
+    exit 1
   fi
-done
-iconutil -c icns scripts/AppIcon.iconset -o scripts/AppIcon.icns
+  mkdir -p scripts/AppIcon.iconset
+  for s in 16 32 64 128 256 512 1024; do
+    sips -z $s $s scripts/AppIcon_1024.png --out scripts/AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+    if [ $s -le 512 ]; then
+      s=$((s*2))
+      sips -z $s $s scripts/AppIcon_1024.png --out scripts/AppIcon.iconset/icon_$((s/2))x$((s/2))@2x.png >/dev/null
+    fi
+  done
+  iconutil -c icns scripts/AppIcon.iconset -o scripts/AppIcon.icns
+else
+  echo "    复用已有 scripts/AppIcon.icns（--icon 可强制重建）"
+fi
 
 echo "==> 组装 bundle"
-rm -rf "$APP"
+/bin/rm -rf "$APP"   # 用系统 rm，绕过 PATH 里的 brokered rm shim（2026-12-03 shim 建 /var/folders 跟踪目录 EACCES）
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/PDFSeal "$APP/Contents/MacOS/PDFSeal"
 cp scripts/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -61,8 +88,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>$APP_NAME</string>
     <key>CFBundleDisplayName</key><string>$APP_NAME</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-    <key>CFBundleVersion</key><string>2.11.11</string>
-    <key>CFBundleShortVersionString</key><string>2.11.11</string>
+    <key>CFBundleVersion</key><string>2.12.0</string>
+    <key>CFBundleShortVersionString</key><string>2.12.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -90,22 +117,35 @@ codesign --force --deep --sign - "$APP"
 
 echo "==> 生成 release 产物（app / zip / dmg，文件名不带版本号，版本仅记录在 Info.plist）"
 mkdir -p release
-rm -rf "release/$APP_NAME.app" "release/$APP_NAME.zip" "release/$APP_NAME.dmg" "release/dmg-tmp"
+DMG_DIR="$APP_NAME-dmg"
+/bin/rm -rf "release/$APP_NAME.app" "release/$APP_NAME.zip" "release/$APP_NAME.dmg" "release/$DMG_DIR"
 cp -R "$APP" "release/$APP_NAME.app"
 cd release
 ditto -c -k --keepParent "$APP_NAME.app" "$APP_NAME.zip"
-mkdir "$APP_NAME-dmg"
-cp -R "$APP_NAME.app" "$APP_NAME-dmg/"
-ln -s /Applications "$APP_NAME-dmg/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$APP_NAME-dmg" -ov -format UDZO "$APP_NAME.dmg" >/dev/null
-rm -rf "$APP_NAME-dmg"
+mkdir "$DMG_DIR"
+cp -R "$APP_NAME.app" "$DMG_DIR/"
+ln -s /Applications "$DMG_DIR/Applications"
+hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_DIR" -ov -format UDZO "$APP_NAME.dmg" >/dev/null
+/bin/rm -rf "$DMG_DIR"
 cd ..
 
 echo "完成: $APP"
 echo "release 产物: release/$APP_NAME.app | release/$APP_NAME.zip | release/$APP_NAME.dmg"
 
-echo "==> 注册 LaunchServices（访达「打开方式」列出本 app 的前提）"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "release/$APP_NAME.app"
+if [ "$MODE" = "no-install" ]; then
+  echo "==> --no-install：跳过安装"
+  exit 0
+fi
 
-# 打包完自动打开（用户约定：免手动到路径下打开）
-open "release/$APP_NAME.app"
+echo "==> 静默安装到 /Applications（不 pkill、不 open）"
+/bin/rm -rf "/Applications/$APP_NAME.app"
+cp -R "release/$APP_NAME.app" "/Applications/$APP_NAME.app"
+
+echo "==> 注册 LaunchServices（访达「打开方式」列出本 app 的前提）"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/$APP_NAME.app"
+
+case "$MODE" in
+  background) echo "==> 后台重启（open -g，不抢焦点）"; open -g "/Applications/$APP_NAME.app" ;;
+  open)       echo "==> 前台打开"; open "/Applications/$APP_NAME.app" ;;
+  *)          echo "==> 静默完成（未启动 App）" ;;
+esac

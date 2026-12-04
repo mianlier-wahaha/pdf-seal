@@ -11,7 +11,6 @@ struct PreviewMainView: View {
     /// 全局共享缩略图缓存（按文档身份隔离 + 后台预取）：切标签回来零重渲染
     @ObservedObject private var thumbStore = ThumbStore.shared
     @State private var currentPage: Int = 0
-    @State private var revisionForCache: Int = -1
     @State private var sidebarWidth: CGFloat = 216   // 左栏宽度，可拖动调整
     @State private var dragStartWidth: CGFloat? = nil
     @State private var editingPage = false           // 当前页数字点击后进入输入跳页

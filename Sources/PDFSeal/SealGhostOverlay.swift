@@ -18,15 +18,7 @@ enum StampPlanner {
         // 骑缝章：每条实例使用各自锁定的印章与位置
         for q in settings.qifengStamps {
             guard let qCG = seals.cgImage(for: q.sealID) else { continue }
-            var c = QifengConfig()
-            c.edge = q.edge
-            c.range = q.effectiveRange(pageCount: pageCount)
-            c.sizeRatio = CGFloat(q.size)
-            c.offset = CGFloat(q.offset)
-            c.firstPageLarger = q.firstPageLarger
-            c.firstPageRatio = CGFloat(q.firstPageRatio)
-            c.middleRatioEnabled = q.middleRatioEnabled
-            c.middleRatio = CGFloat(q.middleRatio)
+            let c = q.makeConfig(pageCount: pageCount)
             let qAspect = seals.aspect(for: q.sealID)
             for var pl in StampGeometry.qifeng(config: c,
                                                pageSizes: pageSizes, sealAspect: qAspect,
@@ -45,10 +37,15 @@ enum StampPlanner {
             let a = seals.aspect(for: inst.sealID)
             var c = FullStampConfig()
             c.anchor = inst.anchor
+            // ⭐ 必须先定 range 再取页高：pageSizes[range.lowerBound] 是「该章起始页」的显示高度。
+            // 原实现先读 pageH 后赋 range，恒取第 0 页高度 → 混合页型文档（A4+A3、横向页）
+            // 里正文章尺寸按错误页高换算，与设置不符（保存/导出/幽灵层/缩略图共用此路径）。
+            c.range = inst.effectiveRange(pageCount: pageCount)
+            guard pageSizes.indices.contains(c.range.lowerBound) else { continue }
             let pageH = pageSizes[c.range.lowerBound].height
+            guard pageH > 0 else { continue }
             c.sizeRatio = CGFloat(inst.heightCm * 28.3465 / pageH)
             c.rotation = CGFloat(inst.rotation)
-            c.range = inst.effectiveRange(pageCount: pageCount)
             for var pl in StampGeometry.full(config: c,
                                              pageSizes: pageSizes, sealAspect: a,
                                              opacity: CGFloat(inst.opacity))

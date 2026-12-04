@@ -18,8 +18,14 @@ struct ContentView: View {
     @EnvironmentObject private var settings: StampSettings
     @EnvironmentObject private var workspace: Workspace
 
-    // 临时探针：--probe 启动直接进编辑页（真实环境事件派发实证用）
-    @State private var entry: MainEntry = ProcessInfo.processInfo.arguments.contains("--probe") ? .edit : .preview
+    // 临时探针：--probe 启动直接进编辑页（仅 DEBUG 编译；发布版恒为预览页）
+    @State private var entry: MainEntry = {
+#if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("--probe") ? .edit : .preview
+#else
+        return .preview
+#endif
+    }()
     @State private var statusText: String?
     @State private var errorText: String?
     @State private var showShareToast = false
@@ -346,7 +352,7 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 12) {
-            Text(doc.document == nil ? L("未打开文件") : "\(doc.displayName) · \(doc.pageCount) 页")
+            Text(doc.document == nil ? L("未打开文件") : "\(doc.displayName) · \(LF("%d 页", doc.pageCount))")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -381,18 +387,8 @@ struct ContentView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.pdf]
-        if let win = NSApp.mainWindow {
-            panel.beginSheetModal(for: win) { resp in
-                if resp == .OK, let url = panel.url {
-                    openPDF(url)
-                }
-            }
-        } else {
-            presentPanel(panel) {
-                if let url = panel.url {
-                    openPDF(url)
-                }
-            }
+        presentPanel(panel, attachToWindow: true) {
+            if let url = panel.url { openPDF(url) }
         }
     }
 
@@ -410,10 +406,22 @@ struct ContentView: View {
     /// 旧实现先 flushPageEdits + flushAnnotations 两次同步写盘，大文档卡 UI 十几秒；
     /// 快照本就携带全部页面+批注改动，一次后台写盘即可同时落两类改动。
     /// 分享：把当前 PDF 文件复制到剪贴板（访达文件语义，微信/邮件等可直接粘贴）
+    /// ⭐ 有未保存编辑时，必须等保存真正落盘后再写剪贴板 + 提示成功；
+    ///   原实现启动异步保存后立刻写剪贴板，粘贴方可能读到旧内容或写了一半的文件，
+    ///   保存失败也会提示「已复制」。
     private func shareCurrentFile() {
         guard let url = doc.url else { errorText = L("请先保存当前 PDF"); return }
-        // 有未保存编辑先落盘（后台写入）；剪贴板放的是文件引用，粘贴方读取时保存早已完成
-        if doc.isDirty || doc.hasPageEdits || doc.hasAnnotationEdits { saveInPlace() }
+        let needsSave = doc.isDirty || doc.hasPageEdits || doc.hasAnnotationEdits
+        if !needsSave {
+            copyToPasteboard(url)
+            return
+        }
+        saveInPlace { ok in
+            if ok { copyToPasteboard(url) }
+        }
+    }
+
+    private func copyToPasteboard(_ url: URL) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([url as NSURL])
@@ -431,52 +439,79 @@ struct ContentView: View {
         }
     }
 
-    private func saveInPlace() {
-        guard let target = doc.url else { errorText = L("请先打开 PDF"); return }
-        guard saveProgress == nil else { return }   // 已有保存进行中
+    /// 原地保存。onFinish(ok) 在主线程回调（保存真正落盘后），供「分享」等后续动作串接。
+    private func saveInPlace(onFinish: ((Bool) -> Void)? = nil) {
+        guard let target = doc.url else {
+            errorText = L("请先打开 PDF"); onFinish?(false); return
+        }
+        guard saveProgress == nil else { onFinish?(false); return }   // 已有保存进行中
         let base = try? buildPlacements()
         let wmParams = watermarkParams
         let hadEdits = doc.hasPageEdits || doc.hasAnnotationEdits
         if !hadEdits && base == nil && wmParams == nil {
             statusText = LF("已保存：%@", doc.displayName)
             doc.isDirty = false
+            onFinish?(true)
             return
         }
         // ⭐ 快照在主线程生成：活文档只在此线程访问；写盘全部转后台
         let snapshot = doc.document?.dataRepresentation()
-        guard snapshot != nil else { errorText = L("写入失败，请检查目标位置是否可写"); return }
+        guard snapshot != nil else {
+            errorText = L("写入失败，请检查目标位置是否可写"); onFinish?(false); return
+        }
         saveProgress = 0.0
         DispatchQueue.global(qos: .userInitiated).async {
-            let ok = snapshot.flatMap { snap in
-                DocumentStore.writeSnapshot(snap, to: target, onProgress: { p in
-                    DispatchQueue.main.async { saveProgress = p * 0.6 }
-                })
-            } ?? false
+            // ⭐ 全程不直接写 target：先在同目录写临时文件，全部成功后原子替换。
+            //   PDFExporter 契约要求 input≠output；原实现 export(input: target, output: target)
+            //   把活文档当输入写回自身，中途失败/被取消时原文件会被截断或损坏。
+            let fm = FileManager.default
+            let baseTmp = DocumentStore.siblingTemp(for: target, tag: "savebase")
+            let outTmp = DocumentStore.siblingTemp(for: target, tag: "saveout")
+            defer {
+                try? fm.removeItem(at: baseTmp)
+                try? fm.removeItem(at: outTmp)
+            }
+            guard let snap = snapshot else {
+                DispatchQueue.main.async {
+                    saveProgress = nil
+                    errorText = L("写入失败，请检查目标位置是否可写")
+                    onFinish?(false)
+                }
+                return
+            }
+            let ok = DocumentStore.writeSnapshot(snap, to: baseTmp, onProgress: { p in
+                DispatchQueue.main.async { saveProgress = p * 0.6 }
+            })
             guard ok else {
                 DispatchQueue.main.async {
                     saveProgress = nil
                     errorText = L("写入失败，请检查目标位置是否可写")
+                    onFinish?(false)
                 }
                 return
             }
             do {
                 if base != nil || wmParams != nil {
                     DispatchQueue.main.async { saveProgress = 0.62 }
-                    try PDFExporter.export(input: target, output: target,
+                    try PDFExporter.export(input: baseTmp, output: outTmp,
                                            placements: base?.placements ?? [], seals: base?.seals ?? [:],
                                            watermark: wmParams?.config, watermarkPages: wmParams?.pages)
                 }
+                let finalTmp = (base != nil || wmParams != nil) ? outTmp : baseTmp
+                try DocumentStore.commitAtomically(finalTmp, to: target)
                 DispatchQueue.main.async {
                     saveProgress = nil
                     statusText = LF("已保存：%@", doc.displayName)
                     doc.isDirty = false   // 原地保存后无未保存改动
                     doc.hasPageEdits = false
                     doc.hasAnnotationEdits = false
+                    onFinish?(true)
                 }
             } catch {
                 DispatchQueue.main.async {
                     saveProgress = nil
-                    errorText = error.localizedDescription
+                    errorText = LError(error)
+                    onFinish?(false)
                 }
             }
         }
@@ -498,8 +533,8 @@ struct ContentView: View {
         panel.directoryURL = srcURL.deletingLastPathComponent()   // 默认原文件所在文件夹
         panel.nameFieldStringValue = "\(stem)-\(L10n.stampedSuffix).pdf"
         panel.allowedContentTypes = [.pdf]
-        panel.beginSheetModal(for: NSApp.mainWindow!) { resp in
-            guard resp == .OK, let target = panel.url else { return }
+        presentPanel(panel, attachToWindow: true) {
+            guard let target = panel.url else { return }
             let tOK = CFAbsoluteTimeGetCurrent()   // 计时黑匣子：面板确认瞬间
             guard saveProgress == nil else { return }   // 已有保存进行中
             let hasOverlays = !(base?.placements.isEmpty ?? true) || wmParams != nil
@@ -515,33 +550,35 @@ struct ContentView: View {
             let overlaySeals = base?.seals ?? [:]
             saveProgress = 0.0
             DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
+                // ⭐ 全程不直接写 target：先写同目录临时文件，全部成功后原子替换。
+                //   原实现先 removeItem(target) 再写，写失败（磁盘满/权限/TCC 拒绝）时
+                //   目标文件已被删除且无备份。
+                let outTmp = DocumentStore.siblingTemp(for: target, tag: "export")
+                defer { try? fm.removeItem(at: outTmp) }
                 do {
-                    if FileManager.default.fileExists(atPath: target.path) {
-                        try FileManager.default.removeItem(at: target)   // 面板已确认覆盖
-                    }
                     // 快路径：无章无水印时纯另存——跳过临时基底与逐页压平（实测 228 页/108MB
                     // 压平要 4s），有页改动直写目标、无改动字节复制，只剩一次必需的写盘
                     if !hasOverlays {
                         if hadEdits {
-                            let ok = DocumentStore.writeSnapshot(snapshot!, to: target, onProgress: { p in
+                            let ok = DocumentStore.writeSnapshot(snapshot!, to: outTmp, onProgress: { p in
                                 DispatchQueue.main.async { saveProgress = p }
                             })
-                            DispatchQueue.main.async {
-                                saveProgress = nil
-                                if ok {
-                                    statusText = LF("已导出：%@", target.lastPathComponent)
-                                    doc.isDirty = false   // 导出后当前编辑已落盘，视为已保存
-                                } else {
+                            guard ok else {
+                                DispatchQueue.main.async {
+                                    saveProgress = nil
                                     errorText = L("写入失败，请检查目标位置是否可写")
                                 }
+                                return
                             }
                         } else {
-                            try FileManager.default.copyItem(at: srcURL, to: target)
-                            DispatchQueue.main.async {
-                                saveProgress = nil
-                                statusText = LF("已导出：%@", target.lastPathComponent)
-                                doc.isDirty = false
-                            }
+                            try fm.copyItem(at: srcURL, to: outTmp)
+                        }
+                        try DocumentStore.commitAtomically(outTmp, to: target)
+                        DispatchQueue.main.async {
+                            saveProgress = nil
+                            statusText = LF("已导出：%@", target.lastPathComponent)
+                            doc.isDirty = false   // 导出后当前编辑已落盘，视为已保存
                         }
                         return
                     }
@@ -559,13 +596,14 @@ struct ContentView: View {
                             tempURL = tmp
                         }
                     }
-                    defer { if let t = tempURL { try? FileManager.default.removeItem(at: t) } }
+                    defer { if let t = tempURL { try? fm.removeItem(at: t) } }
 
                     DispatchQueue.main.async { saveProgress = 0.62 }
                     let tE = CFAbsoluteTimeGetCurrent()
-                    try PDFExporter.export(input: input, output: target,
+                    try PDFExporter.export(input: input, output: outTmp,
                                            placements: overlayPlacements, seals: overlaySeals,
                                            watermark: wmParams?.config, watermarkPages: wmParams?.pages)
+                    try DocumentStore.commitAtomically(outTmp, to: target)
                     saveDiag(String(format: "SAVE   PDFExporter.export=%.0fms afterOK=%.0fms",
                                     (CFAbsoluteTimeGetCurrent() - tE) * 1000, (CFAbsoluteTimeGetCurrent() - tOK) * 1000))
                     DispatchQueue.main.async {
@@ -576,7 +614,7 @@ struct ContentView: View {
                 } catch {
                     DispatchQueue.main.async {
                         saveProgress = nil
-                        errorText = error.localizedDescription
+                        errorText = LError(error)
                     }
                 }
             }
@@ -758,7 +796,7 @@ private struct LibraryWidthDivider: View {
                     if !hovering { NSCursor.arrow.set() }   // 松手时已不在边界上则恢复箭头
                 }
         )
-        .accessibilityLabel("调整印章库宽度")
+        .accessibilityLabel(L("调整印章库宽度"))
     }
 }
 

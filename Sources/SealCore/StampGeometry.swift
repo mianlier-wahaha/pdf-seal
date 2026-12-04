@@ -63,11 +63,6 @@ public struct QifengConfig {
     public var middleRatioEnabled: Bool = true
     /// 中间页（首尾之外）每页占总章图的比例（firstPageLarger=true 且 middleRatioEnabled=true 时生效）
     public var middleRatio: CGFloat = 0.05
-    /// 内页→尾页章条朝页心一侧边缘的渐变带宽（物理毫米，0 = 关闭）。
-    /// 纸厚仿真：边缘浅、向内渐深，避免生硬直线边界。
-    public var fadeWidthMm: CGFloat = 0.05
-    /// 渐变带最边缘的深度系数（0.9 = 边缘为章深的 90%）
-    public var fadeEdgeAlpha: CGFloat = 0.9
     public init() {}
 }
 
@@ -91,8 +86,6 @@ public enum StampGeometry {
     ///     位置取到下一个整数边界（本份印章最右缘）。
     ///   - middleRatioEnabled=false：首尾页各占 firstPageRatio，中间页均分剩余部分。
     ///   跨边界的条自动 wrap 拆成多片拼接，dest 始终贴在边缘缝、不溢出页面。
-    /// - 纸厚仿真：内页→尾页章条朝页心一侧的边缘带 fadeWidthMm 渐变（边缘深度
-    ///   fadeEdgeAlpha×opacity 线性过渡到 opacity），模拟纸张厚度造成的由浅入深。
     public static func qifeng(config: QifengConfig, pageSizes: [CGSize],
                               sealAspect: CGFloat, opacity: CGFloat) -> [StampPlacement] {
         let lo = max(0, config.range.lowerBound)

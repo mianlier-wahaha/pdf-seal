@@ -84,6 +84,57 @@ enum ShapeFillPattern: Hashable, CaseIterable {
     }
 }
 
+/// 波浪线（下划线「波浪」样式）几何：样式选择图标与实际批注共用，避免图标与成品不一致。
+enum WavyGeometry {
+    static let amplitude: CGFloat = 2.5   // pt，峰谷偏移
+    static let period: CGFloat = 8.0      // pt，一个完整正弦波长
+    /// 给定 x（相对起点 x0）与中线 midY 的波浪 y
+    static func y(at x: CGFloat, x0: CGFloat, midY: CGFloat) -> CGFloat {
+        midY + amplitude * sin((x - x0) / period * 2 * .pi)
+    }
+}
+
+/// 填充图案的几何（参数面板大预览与最终批注外观共用，保证所见即所得）。
+/// 坐标系约定：**y 轴向上、原点在 rect 左下**（AppKit 约定）。
+/// SwiftUI 预览侧需沿 rect 中线翻转 y（见 `drawPatternIn`）。
+enum ShapePatternGeometry {
+    static let alpha: CGFloat = 0.55
+    static let step: CGFloat = 7
+    static let lineWidth: CGFloat = 1
+    static let dotDiameter: CGFloat = 2.4
+
+    /// 斜线 / 网格的线段（diagonal 只有左下→右上单方向）
+    static func lines(in rect: CGRect, pattern: ShapeFillPattern) -> [(CGPoint, CGPoint)] {
+        guard pattern == .diagonal || pattern == .crosshatch else { return [] }
+        var out: [(CGPoint, CGPoint)] = []
+        var x = rect.minX - rect.height
+        while x < rect.maxX {
+            out.append((CGPoint(x: x, y: rect.minY), CGPoint(x: x + rect.height, y: rect.maxY)))
+            if pattern == .crosshatch {
+                out.append((CGPoint(x: x, y: rect.maxY), CGPoint(x: x + rect.height, y: rect.minY)))
+            }
+            x += step
+        }
+        return out
+    }
+
+    /// 圆点图案的圆心
+    static func dotCenters(in rect: CGRect, pattern: ShapeFillPattern) -> [CGPoint] {
+        guard pattern == .dots else { return [] }
+        var out: [CGPoint] = []
+        var y = rect.minY + 4
+        while y < rect.maxY {
+            var x = rect.minX + 4
+            while x < rect.maxX {
+                out.append(CGPoint(x: x, y: y))
+                x += step
+            }
+            y += step
+        }
+        return out
+    }
+}
+
 // MARK: 工具参数（所有工具的设置集中在这一结构里，随面板修改实时同步到 PDFView）
 
 struct ToolSettings {
@@ -140,7 +191,9 @@ struct EditMainView: View {
     @EnvironmentObject private var doc: DocumentStore
     @State private var tool: EditTool? = nil
     @State private var settings = ToolSettings()
-    @ObservedObject private var undoCenter = UndoCenter.shared   // 全局撤销/重做（批注+章+页面 三路时间线）
+    // ⭐ 不用 @ObservedObject：body 只调 refresh()/undo()，从不读 UndoCenter 的 @Published，
+    //   挂 @ObservedObject 只会让每次撤销状态变化都重算整个 body（工具栏 + 面板）。
+    private let undoCenter = UndoCenter.shared   // 全局撤销/重做（批注+章+页面 三路时间线）
 
     static let swatches: [Color] = [
         Color(red: 1.00, green: 0.85, blue: 0.20),   // 黄
@@ -418,7 +471,8 @@ struct EditMainView: View {
                     .stroke(Color.secondary, lineWidth: 2)
                     .frame(width: 30, height: 30)
             }
-            widthRow("大小", $settings.eraserSize, options: [5, 10, 15, 20, 30, 40], unit: "px")
+            // 单位是页面空间 pt（半径 = size/2 + 3），不是屏幕像素
+            widthRow("大小", $settings.eraserSize, options: [5, 10, 15, 20, 30, 40], unit: "pt")
             VStack(alignment: .leading, spacing: 4) {
                 Text(L("擦除方式")).font(.caption).foregroundStyle(.secondary)
                 Picker("", selection: $settings.eraserPartial) {
@@ -719,7 +773,7 @@ struct EditMainView: View {
                 var x: CGFloat = 6
                 while x < size.width - 6 {
                     x += 1.5
-                    p.addLine(to: CGPoint(x: x, y: y + 2.6 * sin((x - 6) / 5.2 * .pi)))
+                    p.addLine(to: CGPoint(x: x, y: WavyGeometry.y(at: x, x0: 6, midY: y)))
                 }
             } else {
                 p.move(to: CGPoint(x: 6, y: y))
@@ -814,28 +868,22 @@ struct EditMainView: View {
     }
 
     private func drawPatternIn(_ ctx: GraphicsContext, rect: CGRect, pattern: ShapeFillPattern) {
-        switch pattern {
-        case .none: break
-        case .diagonal, .crosshatch:
-            for offset in stride(from: rect.minX - rect.height, to: rect.maxX, by: 7) {
-                var p = Path()
-                p.move(to: CGPoint(x: offset, y: rect.maxY))
-                p.addLine(to: CGPoint(x: offset + rect.height, y: rect.minY))
-                ctx.stroke(p, with: .color(settings.shapeStrokeColor.opacity(0.5)), style: StrokeStyle(lineWidth: 1))
-                if pattern == .crosshatch {
-                    var q = Path()
-                    q.move(to: CGPoint(x: offset, y: rect.minY))
-                    q.addLine(to: CGPoint(x: offset + rect.height, y: rect.maxY))
-                    ctx.stroke(q, with: .color(settings.shapeStrokeColor.opacity(0.5)), style: StrokeStyle(lineWidth: 1))
-                }
-            }
-        case .dots:
-            for gy in stride(from: rect.minY + 4, to: rect.maxY, by: 7) {
-                for gx in stride(from: rect.minX + 4, to: rect.maxX, by: 7) {
-                    ctx.fill(Path(ellipseIn: CGRect(x: gx - 1.2, y: gy - 1.2, width: 2.4, height: 2.4)),
-                             with: .color(settings.shapeStrokeColor.opacity(0.5)))
-                }
-            }
+        guard pattern != .none else { return }
+        let color = settings.shapeStrokeColor.opacity(ShapePatternGeometry.alpha)
+        // 几何以 y 轴向上定义，SwiftUI 画布 y 轴向下：沿 rect 中线翻转，保证与批注外观一致
+        func flip(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: rect.maxY + rect.minY - p.y) }
+        for (a, b) in ShapePatternGeometry.lines(in: rect, pattern: pattern) {
+            var p = Path()
+            p.move(to: flip(a))
+            p.addLine(to: flip(b))
+            ctx.stroke(p, with: .color(color),
+                       style: StrokeStyle(lineWidth: ShapePatternGeometry.lineWidth))
+        }
+        let d = ShapePatternGeometry.dotDiameter
+        for c in ShapePatternGeometry.dotCenters(in: rect, pattern: pattern) {
+            let f = flip(c)
+            ctx.fill(Path(ellipseIn: CGRect(x: f.x - d / 2, y: f.y - d / 2, width: d, height: d)),
+                     with: .color(color))
         }
     }
 
@@ -916,6 +964,8 @@ struct CircleColorPicker: View {
 
 /// NSColorPanel 颜色变化监听（KVO）：打开时把当前色带入面板，取色后回写绑定。
 /// 面板是全局单例，用 current 指针保证只有最近点开的拾色器回写。
+/// ⚠️ KVO 不 retain 观察者：watcher 析构后系统调色板再变色会向已释放对象发消息
+/// （EXC_BAD_ACCESS）。故必须 deinit 摘除；begin() 也只在未挂载时挂一次。
 final class ColorPanelWatcher: NSObject {
     private static weak var current: ColorPanelWatcher?
     private var binding: Binding<Color>?
@@ -929,6 +979,12 @@ final class ColorPanelWatcher: NSObject {
         if !observing {
             panel.addObserver(self, forKeyPath: "color", options: [.new], context: nil)
             observing = true
+        }
+    }
+
+    deinit {
+        if observing {
+            NSColorPanel.shared.removeObserver(self, forKeyPath: "color")
         }
     }
 
@@ -1061,17 +1117,25 @@ final class AnnotationUndoStack {
         return last
     }
 
-    /// 取全部撤销记录（栈序），整体转入重做栈并清空（「撤销全部」仍可逐条重做）
-    func popAll(document: PDFDocument) -> [Entry] {
-        let key = ObjectIdentifier(document)
-        let entries = undoStack.removeValue(forKey: key) ?? []
-        redoStack[key, default: []].append(contentsOf: entries.reversed())
-        UndoCenter.shared.refresh()
-        return entries
-    }
-
     func hasEntries(document: PDFDocument) -> Bool {
         !(undoStack[ObjectIdentifier(document)]?.isEmpty ?? true)
+    }
+
+    /// 清理某文档的撤销/重做记录。必须在 DocumentStore.load(_:) 换文档时调用：
+    /// ① Entry 强引用 PDFAnnotation，不清则随打开文档数单调泄漏；
+    /// ② 键是 ObjectIdentifier（对象地址），旧文档释放后地址被新文档复用，
+    ///    撤销会把旧文档的批注套到新文档上。
+    func clear(document: PDFDocument) {
+        let key = ObjectIdentifier(document)
+        undoStack.removeValue(forKey: key)
+        redoStack.removeValue(forKey: key)
+        UndoCenter.shared.refresh()
+    }
+
+    /// 兜底清扫：丢弃所有已不存在对应文档的记录（防止任何漏调 clear 的路径继续泄漏）
+    func purgeStale(keeping live: Set<ObjectIdentifier>) {
+        undoStack = undoStack.filter { live.contains($0.key) }
+        redoStack = redoStack.filter { live.contains($0.key) }
     }
 
     func hasRedoEntries(document: PDFDocument) -> Bool {
@@ -1149,35 +1213,13 @@ extension NSView {
 // 真实文字由页面上的 ghost 草稿批注渲染（与最终落纸同一条 draw 路径）；
 // 本编辑器只负责收键盘、显示光标和输入法组字串：已上屏部分透明，组字部分正常显示。
 
-/// 临时 UITEST 开关：环境变量 MPDF_UITEST 或命令行参数 --uitest / --probe 均可触发
-let uitestEnabled: Bool = {
-    let args = ProcessInfo.processInfo.arguments
-    return ProcessInfo.processInfo.environment["MPDF_UITEST"] != nil
-        || args.contains("--uitest") || args.contains("--probe")
-        || args.contains("--probe-close")
-}()
-
-/// 临时 UITEST：直接写文件日志（open 启动时 stderr/统一日志都拿不到）
-func uitestLog(_ fmt: String, _ args: CVarArg...) {
-    guard uitestEnabled else { return }
-    let msg = String(format: fmt, arguments: args)
-    let line = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium) + " " + msg + "\n"
-    if let fh = FileHandle(forWritingAtPath: "/tmp/mpdf_uitest.log") {
-        fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); fh.closeFile()
-    } else {
-        try? line.write(toFile: "/tmp/mpdf_uitest.log", atomically: true, encoding: .utf8)
-    }
-}
+/// UITEST / 探针开关与日志见 Logging.swift（默认关闭，MPDF_LOG=uitest 打开）
 
 final class GhostTextEditor: NSTextView {
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
     /// 文字变化回调（每次键入/组字变化都会触发）
     var onTextChanged: (() -> Void)?
-    /// 已上屏文字透明；组字串用这个颜色显示（与最终文字同色）
-    var inkColor: NSColor = .black {
-        didSet { refreshAttributes() }
-    }
 
     /// 工厂构造：macOS 27 新文本栈下，子类自定义 init 调 super.init(frame:) 会崩溃、
     /// super.init(frame:textContainer: nil) 会让内容存储脱钩（打字全丢），
@@ -1207,12 +1249,6 @@ final class GhostTextEditor: NSTextView {
             return string
         }
         return ns.replacingCharacters(in: mr, with: "")
-    }
-
-    private var markedString: String? {
-        let mr = markedRange()
-        guard mr.length > 0 else { return nil }
-        return (string as NSString).substring(with: mr)
     }
 
     /// 浮层文字全部透明（含组字串）——渲染完全交给 ghost，浮层只留光标；
@@ -1311,39 +1347,18 @@ final class PatternShapeAnnotation: PDFAnnotation {
     }
 
     private func drawPattern(in area: NSRect) {
-        strokeCol.withAlphaComponent(0.55).setFill()
-        strokeCol.withAlphaComponent(0.55).setStroke()
-        switch pattern {
-        case .none:
-            break
-        case .diagonal, .crosshatch:
-            let step: CGFloat = 7
-            var x = area.minX - area.height
-            while x < area.maxX {
-                let p = NSBezierPath()
-                p.move(to: NSPoint(x: x, y: area.minY))
-                p.line(to: NSPoint(x: x + area.height, y: area.maxY))
-                p.lineWidth = 1
-                p.stroke()
-                if pattern == .crosshatch {
-                    let q = NSBezierPath()
-                    q.move(to: NSPoint(x: x, y: area.maxY))
-                    q.line(to: NSPoint(x: x + area.height, y: area.minY))
-                    q.lineWidth = 1
-                    q.stroke()
-                }
-                x += step
-            }
-        case .dots:
-            var y = area.minY + 4
-            while y < area.maxY {
-                var x = area.minX + 4
-                while x < area.maxX {
-                    NSBezierPath(ovalIn: NSRect(x: x - 1.2, y: y - 1.2, width: 2.4, height: 2.4)).fill()
-                    x += 7
-                }
-                y += 7
-            }
+        strokeCol.withAlphaComponent(ShapePatternGeometry.alpha).setFill()
+        strokeCol.withAlphaComponent(ShapePatternGeometry.alpha).setStroke()
+        for (a, b) in ShapePatternGeometry.lines(in: area, pattern: pattern) {
+            let p = NSBezierPath()
+            p.move(to: a)
+            p.line(to: b)
+            p.lineWidth = ShapePatternGeometry.lineWidth
+            p.stroke()
+        }
+        let d = ShapePatternGeometry.dotDiameter
+        for c in ShapePatternGeometry.dotCenters(in: area, pattern: pattern) {
+            NSBezierPath(ovalIn: NSRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d)).fill()
         }
     }
 }
@@ -1653,51 +1668,39 @@ struct AnnotationPageView: NSViewRepresentable {
         ghost.attach(to: v)
         v.sealGhost = ghost
         v.readSettings = { [binding = $settings] in binding.wrappedValue }
-        v.onAddAnnotation = { pageIdx, anno in
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx, action: .added(anno))
+        // 记一条批注撤销 + 置脏 + 通知刷新（7 个回调共用的模板）
+        func record(_ pageIdx: Int, _ action: AnnotationUndoAction) {
+            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx, action: action)
+            markEdited()
+        }
+        func markEdited() {
             doc.isDirty = true
             doc.hasAnnotationEdits = true
             onAdded()
+        }
+        v.onAddAnnotation = { pageIdx, anno in
+            record(pageIdx, .added(anno))
         }
         v.onRemoveAnnotation = { pageIdx, anno in
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx, action: .removed(anno))
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            record(pageIdx, .removed(anno))
         }
         v.onCompositeErase = { pageIdx, original, pieces in
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx,
-                                            action: .replaced(original: original, pieces: pieces))
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            record(pageIdx, .replaced(original: original, pieces: pieces))
         }
         v.onAddBatch = { pageIdx, annos in
             // 一次划选落多行 = 单条撤销记录（⌘Z 一次全撤）
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx, action: .addedBatch(annos))
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            record(pageIdx, .addedBatch(annos))
         }
         v.onAddCrossPage = { pairs in
             // 隐藏「每页同一位置」= 跨页单条撤销记录（⌘Z 一次全撤）
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pairs[0].0, action: .addedCrossPage(pairs))
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            record(pairs[0].0, .addedCrossPage(pairs))
         }
         v.onGeometryEdited = {
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            markEdited()   // 几何改动由 selectionMouseUp 自行入栈
         }
         v.onTextEdited = { pageIdx, anno, beforeGeom, beforeText, afterGeom, afterText in
-            AnnotationUndoStack.shared.push(document: doc.document!, pageIndex: pageIdx,
-                                            action: .textEdited(anno, beforeGeom: beforeGeom, beforeText: beforeText,
-                                                                afterGeom: afterGeom, afterText: afterText))
-            doc.isDirty = true
-            doc.hasAnnotationEdits = true
-            onAdded()
+            record(pageIdx, .textEdited(anno, beforeGeom: beforeGeom, beforeText: beforeText,
+                                        afterGeom: afterGeom, afterText: afterText))
         }
         context.coordinator.syncState(v, tool: tool, settings: settings)
         return v
@@ -1709,20 +1712,42 @@ struct AnnotationPageView: NSViewRepresentable {
         if v.document !== doc.document {
             v.document = doc.document
         }
-        // 章数据变化（落章/移动/删除/换文档）→ 幽灵层同步
+        // 章数据变化（落章/移动/删除/换文档）→ 幽灵层同步。
+        // ⭐ 加脏检查：原实现每次 updateNSView 都无条件重跑 StampPlanner.build（O(章×页)），
+        //   拖滑杆/撤销时掉帧。仅当（文档身份 + 页数 + 章参数指纹）变化才重建。
         if let ghost = v.sealGhost {
-            if let (pls, imgs) = try? StampPlanner.build(settings: stampSettings, seals: seals,
-                                                         pageSizes: doc.pageSizes, pageCount: doc.pageCount) {
-                ghost.sync(placements: pls, images: imgs)
-            } else {
-                ghost.sync(placements: [], images: [:])
+            let fingerprint = stampFingerprint
+            if context.coordinator.lastStampFingerprint != fingerprint
+                || context.coordinator.lastGhostDoc !== doc.document {
+                context.coordinator.lastStampFingerprint = fingerprint
+                context.coordinator.lastGhostDoc = doc.document
+                if let (pls, imgs) = try? StampPlanner.build(settings: stampSettings, seals: seals,
+                                                             pageSizes: doc.pageSizes, pageCount: doc.pageCount) {
+                    ghost.sync(placements: pls, images: imgs)
+                } else {
+                    ghost.sync(placements: [], images: [:])
+                }
             }
         }
+    }
+
+    /// 章参数指纹：只取影响 placement 的字段，避免无关 @Published 触发重建
+    private var stampFingerprint: String {
+        let q = stampSettings.qifengStamps.map {
+            "\($0.sealID)|\($0.edge.rawValue)|\($0.rangeStart)|\($0.rangeEnd)|\($0.allPages)|\($0.size)|\($0.offset)|\($0.firstPageLarger)|\($0.firstPageRatio)|\($0.middleRatioEnabled)|\($0.middleRatio)|\($0.removedPages.sorted())"
+        }.joined(separator: ";")
+        let f = stampSettings.fullStamps.map {
+            "\($0.sealID)|\($0.anchor.x),\($0.anchor.y)|\($0.rangeStart)|\($0.rangeEnd)|\($0.allPages)|\($0.widthCm)|\($0.heightCm)|\($0.rotation)|\($0.opacity)|\($0.removedPages.sorted())"
+        }.joined(separator: ";")
+        return "\(doc.pageCount)|\(stampSettings.qifengOpacity)|\(seals.seals.map(\.id))|\(q)|\(f)"
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator {
+        var lastStampFingerprint: String?
+        weak var lastGhostDoc: PDFDocument?
+
         func syncState(_ v: AnnotationPDFView, tool: EditTool?, settings: ToolSettings) {
             if v.activeTool != tool {
                 v.activeTool = tool
@@ -1798,7 +1823,18 @@ final class AnnotationPDFView: PDFView {
         return v
     }()
 
+    // MARK: 轻量黑匣子诊断（默认关闭；MPDF_LOG=diag 打开，落盘 ~/Library/Logs/mPDF/）
+
+    static func diag(_ s: String) { MLog.write(.diag, s) }
+
+    static func flushDiag() { /* 统一日志异步落盘，无需手动 flush */ }
+
+    static func installDiag() { /* 统一日志惰性初始化，无需安装 */ }
+
+#if DEBUG
     /// 临时 UITEST：独立窗口 harness（定位打字问题用，绕开 SwiftUI 标签页）
+    /// ⚠️ 整块调试探针仅 DEBUG 编译：发布版不含开窗 / CGEvent 注入 / NSApp.terminate，
+    ///   误触参数不会杀 App，也不会往生产代码里塞 250+ 行调试逻辑。
     static func runUITestHarness() {
         guard let doc = PDFDocument(url: URL(fileURLWithPath: "/tmp/mpdf_test.pdf")) else {
             uitestLog("[UITEST] harness: cannot load test pdf"); return
@@ -1846,44 +1882,6 @@ final class AnnotationPDFView: PDFView {
     private var probeDidDump = false
     private var probeEventCount = 0
 
-    // MARK: 轻量黑匣子诊断（常开，环形缓冲，退出时落盘 /tmp/mpdf_diag.log）
-    static var diagLines: [String] = []
-    static var diagFlushed = 0
-    static var diagInstalled = false
-
-    static func diag(_ s: String) {
-        let line = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium) + " " + s
-        diagLines.append(line)
-        if diagLines.count >= 20 { flushDiag() }
-    }
-
-    static func flushDiag() {
-        guard !diagLines.isEmpty else { return }
-        diagFlushed += diagLines.count
-        let body = diagLines.joined(separator: "\n") + "\n"
-        diagLines.removeAll()
-        if let fh = FileHandle(forWritingAtPath: "/tmp/mpdf_diag.log") {
-            fh.seekToEndOfFile(); fh.write(body.data(using: .utf8)!); fh.closeFile()
-        } else {
-            try? "=== diag start ===\n".write(toFile: "/tmp/mpdf_diag.log", atomically: true, encoding: .utf8)
-            if let fh = FileHandle(forWritingAtPath: "/tmp/mpdf_diag.log") {
-                fh.seekToEndOfFile(); fh.write(body.data(using: .utf8)!); fh.closeFile()
-            }
-        }
-        if diagFlushed > 800 {   // 防止无限膨胀：超限后停写（保留文件可读）
-            diagLines = []
-        }
-    }
-
-    static func installDiag() {
-        guard !diagInstalled else { return }
-        diagInstalled = true
-        try? "=== diag start \(Date()) ===\n".write(toFile: "/tmp/mpdf_diag.log", atomically: true, encoding: .utf8)
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            flushDiag()
-        }
-    }
-
     /// 真实环境被动探针：dump 真实窗口/层级 + 装事件流监视 + 造批注注入事件
     private func passiveProbe(retries: Int) {
         guard let w = window, !probeDidDump else {
@@ -1898,7 +1896,7 @@ final class AnnotationPDFView: PDFView {
         probeDidDump = true
         uitestLog("[REAL] === probe view=%d winTitle=%@ acceptsMouseMoved=%d enclosing=%@ inner=%@",
                   Int(bitPattern: Unmanaged.passUnretained(self).toOpaque()),
-                  w.title ?? "?",
+                  w.title,
                   w.acceptsMouseMovedEvents ? 1 : 0,
                   enclosingScrollView.map { "\(type(of: $0))" } ?? "nil",
                   innerScrollView().map { "\(type(of: $0))" } ?? "nil")
@@ -1930,7 +1928,7 @@ final class AnnotationPDFView: PDFView {
             uitestLog("[RMON] t=%d loc=%@ win=%@", ev.type.rawValue, NSStringFromPoint(ev.locationInWindow),
                       ev.window?.title ?? "nil")
             return ev
-        })
+        } as Any)
         Self.probeLogging = true
         // 注入：mouseMoved 到批注右下控制点 + scrollWheel
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -2013,7 +2011,7 @@ final class AnnotationPDFView: PDFView {
             matching: [.mouseMoved, .scrollWheel, .magnify, .leftMouseDown, .leftMouseDragged]) { ev in
             uitestLog("[MON] rawType=%d loc=%@", ev.type.rawValue, NSStringFromPoint(ev.locationInWindow))
             return ev
-        })
+        } as Any)
         Self.probeLogging = true
         // 4) 合成 mouseMoved（macOS 27 SDK 已移除 NSEvent 工厂方法 → CGEvent 构造，只创建不 post）
         let vr = convert(rect, from: page)
@@ -2044,6 +2042,7 @@ final class AnnotationPDFView: PDFView {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { NSApp.terminate(nil) }
         }
     }
+#endif   // DEBUG（调试探针块结束）
 
     override func layout() {
         super.layout()
@@ -2103,12 +2102,14 @@ final class AnnotationPDFView: PDFView {
         if let obs = scrollObserver { NotificationCenter.default.removeObserver(obs); scrollObserver = nil }
         if let obs = zoomObserver { NotificationCenter.default.removeObserver(obs); zoomObserver = nil }
         attachScrollObserver()
+#if DEBUG
         // 真实环境被动探针（--probe）：等待文档加载后 dump + 注入事件
         if ProcessInfo.processInfo.arguments.contains("--probe") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 self?.passiveProbe(retries: 3)
             }
         }
+#endif
     }
 
     deinit {
@@ -2132,7 +2133,9 @@ final class AnnotationPDFView: PDFView {
                 }
             }
         }
+#if DEBUG
         if Self.probeLogging { uitestLog("[SCROLL] canvasDidScroll fired sel=%d", selectedAnno != nil ? 1 : 0) }
+#endif
         if selectedAnno != nil { updateSelectionOverlay() }
         if textPopup != nil { syncGhostFromEditor() }
     }
@@ -2244,7 +2247,7 @@ final class AnnotationPDFView: PDFView {
             overlayView.previewLine = (convert(a, from: page), convert(b, from: page))
         default:
             guard let a = startPt, let b = currentPt else { return }
-            let r = normalizedRect(convert(a, from: page), convert(b, from: page))
+            let r = Self.normalizedRect(convert(a, from: page), convert(b, from: page))
             overlayView.previewRect = r
             overlayView.previewLine = nil
             overlayView.previewPath = nil
@@ -2283,10 +2286,12 @@ final class AnnotationPDFView: PDFView {
             }
             Self.diag("mm#\(Self.diagMMCount) inB=\(bounds.contains(p) ? 1 : 0) handle=\(hoverHandleIndex(atView: p).map { String($0) } ?? "-") sel=\(selectedAnno != nil ? 1 : 0) annoHit=\(annoHit)")
         }
+#if DEBUG
         if Self.probeLogging {
             uitestLog("[MM] fired loc=%@ inBounds=%d", NSStringFromPoint(convert(event.locationInWindow, from: nil)),
                       bounds.contains(convert(event.locationInWindow, from: nil)) ? 1 : 0)
         }
+#endif
         // 只处理画布范围内的事件（跟踪区已限 bounds，双保险；拖拽中例外）
         let vp = convert(event.locationInWindow, from: nil)
         guard bounds.contains(vp) || selMode != .none else {
@@ -2313,7 +2318,9 @@ final class AnnotationPDFView: PDFView {
         if Self.diagCUCount == 1 || Self.diagCUCount % 30 == 0 {
             Self.diag("cu#\(Self.diagCUCount)")
         }
+#if DEBUG
         if Self.probeLogging { uitestLog("[CU] cursorUpdate fired") }
+#endif
         // 边界守卫：光标在画布外（顶栏/面板）时交给其他视图/按钮的光标逻辑
         guard bounds.contains(convert(event.locationInWindow, from: nil)) else {
             super.cursorUpdate(with: event)
@@ -2471,9 +2478,15 @@ final class AnnotationPDFView: PDFView {
     private static let diagNECursor = makeDiagCursor(nesw: true)
     private static let diagNWCursor = makeDiagCursor(nesw: false)
 
+    /// 橡皮擦实际命中半径（**页面空间 pt**）：可见光圈与命中判定共用同一份，
+    /// 原实现两处各算一套（可见 `max(size,8)` 未乘缩放、命中 `max(size,6)/2+3`），
+    /// 看到的圈约为实际擦除范围 2 倍且不随缩放变化。
+    private var eraserRadiusPage: CGFloat { max(CGFloat(settings.eraserSize), 6) / 2 + 3 }
+
     /// 橡皮擦模式：跟随鼠标显示尺寸圈（按下/拖动同样跟随；局部重绘保证流畅）
     private func updateEraserCursor(atView vp: NSPoint) {
-        let r = max(CGFloat(settings.eraserSize), 8)
+        // 页面空间半径 → 视图空间半径（乘当前缩放），保证看到的圈 = 实际擦除范围
+        let r = eraserRadiusPage * scaleFactor
         let old = overlayView.cursorCircle.map {
             NSRect(x: $0.0.x - $0.1 - 4, y: $0.0.y - $0.1 - 4, width: $0.1 * 2 + 8, height: $0.1 * 2 + 8)
         }
@@ -2676,7 +2689,7 @@ final class AnnotationPDFView: PDFView {
     // MARK: 橡皮擦（整条消失 = 删除触及的最上层批注；只擦触及部分 = 切分自绘笔迹）
 
     private func eraseAnnotation(at pt: NSPoint, page: PDFPage) {
-        let r = max(CGFloat(settings.eraserSize), 6) / 2 + 3
+        let r = eraserRadiusPage
         let hitRect = NSRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
         let idx = document.map { $0.index(for: page) } ?? -1
         guard idx >= 0 else { return }
@@ -2983,11 +2996,11 @@ final class AnnotationPDFView: PDFView {
         var geom = orig
         geom.lineStart = s
         geom.lineEnd = e
-        geom.bounds = normalizedRectStatic(s, e).insetBy(dx: -padX, dy: -padY)
+        geom.bounds = normalizedRect(s, e).insetBy(dx: -padX, dy: -padY)
         return geom
     }
 
-    private static func normalizedRectStatic(_ a: NSPoint, _ b: NSPoint) -> NSRect {
+    private static func normalizedRect(_ a: NSPoint, _ b: NSPoint) -> NSRect {
         NSRect(x: min(a.x, b.x), y: min(a.y, b.y),
                width: abs(b.x - a.x), height: abs(b.y - a.y))
     }
@@ -3039,7 +3052,6 @@ final class AnnotationPDFView: PDFView {
 
     private var textPopup: GhostTextEditor?
     private var textPopupPage: PDFPage?
-    private var textPopupRect: NSRect?    // 页面空间放置矩形（随文字宽度/旋转实时更新）
     private var textPopupAnchor: NSPoint? // 页面空间点击锚点
     /// ghost 草稿批注：输入期间挂在页面上，用最终 draw 路径实时渲染（所见即所得）
     private var ghostAnno: RotatableTextAnnotation?
@@ -3057,7 +3069,7 @@ final class AnnotationPDFView: PDFView {
     /// 按当前文字/字体/旋转计算弹框与最终放置矩形。
     /// 宽度随文字自适应（上限页宽 92%，超出换行）；90/270° 时放置矩形为旋转后占地。
     private func textGeometry(text: String, page: PDFPage, anchor: NSPoint)
-        -> (pageRect: NSRect, viewFrame: NSRect) {
+        -> (pageRect: NSRect, viewFrame: NSRect, scale: CGFloat) {
         let font = settings.textFont()
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byWordWrapping
@@ -3073,11 +3085,18 @@ final class AnnotationPDFView: PDFView {
             ? NSRect(x: anchor.x - h / 2, y: anchor.y - w / 2, width: h, height: w)
             : NSRect(x: anchor.x, y: anchor.y - h, width: w, height: h)
         let foot = convert(pageRect, from: page)   // 视图空间旋转后占地
-        // 未旋转时弹框即占地；旋转时弹框用未旋转尺寸、绕中心旋转到占地位置
+        // 未旋转时弹框即占地；旋转时弹框用未旋转尺寸、绕中心旋转到占地位置。
+        // ⭐ 弹框尺寸必须取视图空间的 foot.height/foot.width（未旋转文字宽/高），
+        //   不能用页面空间的 w/h——缩放≠100% 时编辑器尺寸不随缩放变化、字号比例算成 w/h，
+        //   光标与字形错位。与 beginTextEdit 的既有实现（existingRect 分支）保持同一算法。
         let viewFrame = swap
-            ? NSRect(x: foot.midX - w / 2, y: foot.midY - h / 2, width: w, height: h)
+            ? NSRect(x: foot.midX - foot.height / 2, y: foot.midY - foot.width / 2,
+                     width: foot.height, height: foot.width)
             : foot
-        return (pageRect, viewFrame)
+        // 页面→视图缩放比：未旋转文字宽度在页面空间为 (swap ? pageRect.height : pageRect.width)
+        let baseW = swap ? pageRect.height : pageRect.width
+        let scale = baseW > 0 ? viewFrame.width / baseW : 1
+        return (pageRect, viewFrame, scale)
     }
 
     /// 光标与 ghost 字形对齐的关键：ghost 按页面空间渲染后再被 PDFView 缩放显示，
@@ -3110,11 +3129,10 @@ final class AnnotationPDFView: PDFView {
         ghost.bounds = geo.pageRect
 
         // 浮层：同一几何定位；容器加宽防组字串换行（文字透明，宽了无副作用）
-        textPopupRect = geo.pageRect
         editor.frame = geo.viewFrame
         editor.textContainer?.containerSize = NSSize(width: geo.viewFrame.width + 200,
                                                      height: .greatestFiniteMagnitude)
-        scaleEditorFont(editor, scale: geo.viewFrame.width / max(geo.pageRect.width, 1))
+        scaleEditorFont(editor, scale: geo.scale)
         let swap = Int(abs(textRot)) % 180 == 90
         editor.frameCenterRotation = swap ? CGFloat(textRot) : 0
         // 编辑既有批注时 ghost 在选中态：文字增减改了 bounds，选中框同步跟随
@@ -3147,7 +3165,7 @@ final class AnnotationPDFView: PDFView {
         textPopupAnchor = point
         let editor = GhostTextEditor.make()
         editor.font = settings.textFont()
-        editor.inkColor = NSColor(settings.textColor)
+        editor.refreshAttributes()   // 浮层文字全透明，渲染交给 ghost
         editor.string = prefilled
         editor.onCommit = { [weak self] in self?.commitTextInput() }
         editor.onCancel = { [weak self] in self?.cancelTextInput() }
@@ -3177,7 +3195,6 @@ final class AnnotationPDFView: PDFView {
 
         if let existing = existingRect {
             // 编辑已有文本框：保持原占地
-            textPopupRect = existing
             let foot = convert(existing, from: page)
             let swap = Int(abs(textRot)) % 180 == 90
             editor.frame = swap
@@ -3284,7 +3301,6 @@ final class AnnotationPDFView: PDFView {
         textEditBeforeText = nil
         textRotationOverride = nil
         textPopupPage = nil
-        textPopupRect = nil
         textPopupAnchor = nil
         window?.makeFirstResponder(self)
     }
@@ -3293,7 +3309,7 @@ final class AnnotationPDFView: PDFView {
     func refreshTextPopupIfOpen(settings: ToolSettings) {
         guard let editor = textPopup else { return }
         editor.font = settings.textFont()
-        editor.inkColor = NSColor(settings.textColor)   // 触发 refreshAttributes
+        editor.refreshAttributes()   // 颜色/字号变化后重新套用全透明属性
         syncGhostFromEditor()
         editor.needsDisplay = true
     }
@@ -3400,7 +3416,7 @@ final class AnnotationPDFView: PDFView {
     private func makeAnnotation(tool: EditTool?, page: PDFPage, a: NSPoint, b: NSPoint) -> PDFAnnotation? {
         switch tool {
         case .highlight:
-            let rect = normalizedRect(a, b)
+            let rect = Self.normalizedRect(a, b)
             guard rect.width > 2, rect.height > 2 else { return nil }
             let anno = PDFAnnotation(bounds: rect, forType: .highlight, withProperties: nil)
             anno.color = NSColor(settings.highlightColor).withAlphaComponent(0.40)
@@ -3439,7 +3455,7 @@ final class AnnotationPDFView: PDFView {
             return shapeAnnotation(a: a, b: b)
 
         case .redact:
-            let rect = normalizedRect(a, b)
+            let rect = Self.normalizedRect(a, b)
             guard rect.width > 2, rect.height > 2 else { return nil }
             let redactNS = NSColor(settings.redactColor)
             let anno = PDFAnnotation(bounds: rect, forType: .square, withProperties: nil)
@@ -3468,11 +3484,10 @@ final class AnnotationPDFView: PDFView {
     private func wavyInk(a: NSPoint, b: NSPoint, color: NSColor, width: CGFloat) -> PenStrokeAnnotation? {
         let midY = (a.y + b.y) / 2
         let x0 = min(a.x, b.x), x1 = max(a.x, b.x)
-        let amp: CGFloat = 2.5, period: CGFloat = 8.0
         var pts: [NSPoint] = []
         var x = x0
         while x <= x1 {
-            pts.append(NSPoint(x: x, y: midY + amp * sin((x - x0) / period * 2 * .pi)))
+            pts.append(NSPoint(x: x, y: WavyGeometry.y(at: x, x0: x0, midY: midY)))
             x += 1
         }
         guard pts.count > 1 else { return nil }
@@ -3519,7 +3534,7 @@ final class AnnotationPDFView: PDFView {
 
         switch settings.shapeVariant {
         case .rect, .ellipse:
-            let rect = normalizedRect(a, b)
+            let rect = Self.normalizedRect(a, b)
             guard rect.width > 2, rect.height > 2 else { return nil }
             // bounds 按线宽外扩，粗描边不被注记边界截断；实际绘制区域用 contentRect 记录
             // 用 .stamp 类型强制 PDFKit 走自绘外观流（.square 类型 macOS 上画完不显示）
@@ -3542,7 +3557,7 @@ final class AnnotationPDFView: PDFView {
             // 否则线宽较大时箭头头被注记边界裁掉；纯直线只需线宽外扩（原 width+6 保守值保留）
             let headLen: CGFloat = settings.shapeVariant == .line ? 0 : 6 + 3 * width
             let pad = width + 6 + headLen
-            let rect = normalizedRect(a, b).insetBy(dx: -pad, dy: -pad)
+            let rect = Self.normalizedRect(a, b).insetBy(dx: -pad, dy: -pad)
             let l = PDFAnnotation(bounds: rect, forType: .line, withProperties: nil)
             // PDFKit 的 startPoint/endPoint 是相对注记 bounds 原点的坐标（不是页面空间）
             l.startPoint = NSPoint(x: a.x - rect.origin.x, y: a.y - rect.origin.y)
@@ -3559,11 +3574,6 @@ final class AnnotationPDFView: PDFView {
             l.border = border
             return l
         }
-    }
-
-    private func normalizedRect(_ a: NSPoint, _ b: NSPoint) -> NSRect {
-        NSRect(x: min(a.x, b.x), y: min(a.y, b.y),
-               width: abs(b.x - a.x), height: abs(b.y - a.y))
     }
 
     private func hitPage(_ event: NSEvent) -> PDFPage? {

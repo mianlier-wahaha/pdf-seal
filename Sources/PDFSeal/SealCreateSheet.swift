@@ -87,14 +87,14 @@ struct SealCreateSheet: View {
                 Toggle(L("白色转成透明"), isOn: $state.whiteToTransparent)
                 Spacer()
                 Text(L("尺寸(cm)")).font(.callout)
-                TextField("宽", value: $state.widthCm, format: .number.precision(.fractionLength(0...1)))
+                TextField(L("宽"), value: $state.widthCm, format: .number.precision(.fractionLength(0...1)))
                     .multilineTextAlignment(.center)
                     .frame(width: 54)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { state.clampSize() }
                     .onChange(of: state.widthCm) { _ in state.syncAspect(fromWidth: true) }
                 Text("×").foregroundStyle(.secondary)
-                TextField("高", value: $state.heightCm, format: .number.precision(.fractionLength(0...1)))
+                TextField(L("高"), value: $state.heightCm, format: .number.precision(.fractionLength(0...1)))
                     .multilineTextAlignment(.center)
                     .frame(width: 54)
                     .textFieldStyle(.roundedBorder)

@@ -73,15 +73,4 @@ final class Workspace: ObservableObject {
             activeIndex -= 1
         }
     }
-
-    /// 拖拽排序
-    func move(_ id: UUID, to index: Int) {
-        guard let i = sessions.firstIndex(where: { $0.id == id }), i != index,
-              sessions.indices.contains(index) else { return }
-        let s = sessions.remove(at: i)
-        sessions.insert(s, at: index)
-        if let ni = sessions.firstIndex(where: { $0.id == s.id }) {
-            activeIndex = ni
-        }
-    }
 }

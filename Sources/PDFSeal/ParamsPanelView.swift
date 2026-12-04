@@ -14,7 +14,7 @@ struct ParamsPanelView: View {
         VStack(spacing: 0) {
             Form {
                 Section(L("骑缝章")) {
-                    Picker("缝位", selection: $settings.edge) {
+                    Picker(L("缝位"), selection: $settings.edge) {
                         ForEach(SeamEdge.allCases) { e in Text(L(e.label)).tag(e) }
                     }
                     .pickerStyle(.segmented)

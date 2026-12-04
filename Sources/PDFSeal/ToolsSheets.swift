@@ -160,45 +160,6 @@ enum PDFBuilder {
         }
         return []
     }
-
-    /// 剪贴板 → 图像（每张一页）或文字（A4 排版）
-    static func fromClipboard() throws -> PDFDocument {
-        let pb = NSPasteboard.general
-        if let imgs = pb.readObjects(forClasses: [NSImage.self]) as? [NSImage], !imgs.isEmpty {
-            let out = PDFDocument()
-            for img in imgs { out.insert(PDFPage(image: img)!, at: out.pageCount) }
-            return out
-        }
-        if let str = pb.string(forType: .string), !str.isEmpty {
-            return fromText(NSAttributedString(string: str), pageSize: PagePreset.pt(wCm: 21, hCm: 29.7))
-        }
-        throw PDFBuildError(message: L("剪贴板中没有可用的图像或文字"))
-    }
-
-    /// 富文本 → 分页 PDF（Word/RTF/TXT/HTML 通用）
-    static func fromText(_ attr: NSAttributedString, pageSize: CGSize) -> PDFDocument {
-        let margin: CGFloat = 36
-        let frameRect = CGRect(x: margin, y: margin,
-                               width: pageSize.width - 2 * margin, height: pageSize.height - 2 * margin)
-        let setter = CTFramesetterCreateWithAttributedString(attr)
-        let data = NSMutableData()
-        var mediaBox = CGRect(origin: .zero, size: pageSize)
-        let consumer = CGDataConsumer(data: data as CFMutableData)!
-        let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, _: nil)!
-        var loc = 0
-        while loc < attr.length {
-            ctx.beginPDFPage(nil)
-            let path = CGPath(rect: frameRect, transform: nil)
-            let frame = CTFramesetterCreateFrame(setter, CFRange(location: loc, length: 0), path, nil)
-            CTFrameDraw(frame, ctx)
-            let visible = CTFrameGetVisibleStringRange(frame)
-            if visible.length == 0 { break }   // 防异常死循环
-            loc = visible.location + visible.length
-            ctx.endPDFPage()
-        }
-        ctx.closePDF()
-        return PDFDocument(data: data as Data) ?? PDFDocument()
-    }
 }
 
 // MARK: - 合并文件
@@ -484,7 +445,7 @@ struct MergeFilesView: View {
             } catch {
                 DispatchQueue.main.async {
                     working = false
-                    errorText = error.localizedDescription
+                    errorText = LError(error)
                 }
             }
         }
@@ -832,7 +793,7 @@ struct ImagesToPDFView: View {
             } catch {
                 DispatchQueue.main.async {
                     working = false
-                    errorText = error.localizedDescription
+                    errorText = LError(error)
                 }
             }
         }
@@ -1080,7 +1041,7 @@ struct ClipboardToPDFView: View {
             } catch {
                 DispatchQueue.main.async {
                     working = false
-                    errorText = error.localizedDescription
+                    errorText = LError(error)
                 }
             }
         }

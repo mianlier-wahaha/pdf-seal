@@ -105,21 +105,15 @@ struct SealLibraryView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let img = NSImage(contentsOf: url) else {
-                seals.importError = "无法读取图片，请使用 PNG/JPG"
+                seals.importError = L("无法读取图片，请使用 PNG/JPG")
                 return
             }
             state.pendingImport = PendingImport(
                 image: img,
                 suggestedName: url.deletingPathExtension().lastPathComponent)
         }
-        if let win = NSApp.mainWindow {
-            panel.beginSheetModal(for: win) { resp in
-                if resp == .OK, let url = panel.url { handle(url) }
-            }
-        } else {
-            presentPanel(panel) {
-                if let url = panel.url { handle(url) }
-            }
+        presentPanel(panel, attachToWindow: true) {
+            if let url = panel.url { handle(url) }
         }
     }
 }

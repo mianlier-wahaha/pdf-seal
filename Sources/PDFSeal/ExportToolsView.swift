@@ -3,6 +3,7 @@ import PDFKit
 import AppKit
 import CoreGraphics
 import UniformTypeIdentifiers
+import SealCore
 
 // MARK: - 导出工具（P1 压缩 / P2 加密 / P3 导出图片 / 图像型 PDF）
 //
@@ -20,16 +21,10 @@ enum PDFRaster {
     }
 
     /// 渲染单页为位图（后台线程安全）。返回 (位图, 显示尺寸 pt)。
-    /// 旋转页先按 /Rotate 转正（与 PDFExporter 同一套四角度变换），再按 DPI 缩放。
+    /// 旋转页先按 /Rotate 转正（与 PDFExporter 共用 PageBox 同一套变换），再按 DPI 缩放。
     static func renderPage(_ doc: CGPDFDocument, index: Int, dpi: CGFloat) -> (image: CGImage, displaySize: CGSize)? {
         guard let page = doc.page(at: index + 1) else { return nil }
-        let mb = page.getBoxRect(.mediaBox)
-        let rot = Int(page.rotationAngle) % 360
-        let display: CGSize
-        switch rot {
-        case 90, -270, 270, -90: display = CGSize(width: mb.height, height: mb.width)
-        default: display = mb.size
-        }
+        let (angle, display, mb) = PageBox.rotationAndSize(of: page)
         let scale = max(dpi / 72, 0.1)
         let pw = max(Int(display.width * scale), 1)
         let ph = max(Int(display.height * scale), 1)
@@ -40,12 +35,7 @@ enum PDFRaster {
         bmp.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
         bmp.interpolationQuality = .high
         bmp.saveGState()
-        switch rot {
-        case 90: bmp.concatenate(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: mb.width))
-        case 180: bmp.concatenate(CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: mb.width, ty: mb.height))
-        case 270, -90: bmp.concatenate(CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: mb.height, ty: 0))
-        default: break
-        }
+        PageBox.applyDisplayTransform(angle: angle, mediaBox: mb, in: bmp)
         bmp.scaleBy(x: scale, y: scale)   // 此时用户空间=显示空间(pt)，缩放映射到像素
         bmp.drawPDFPage(page)
         bmp.restoreGState()
@@ -66,56 +56,65 @@ enum PDFRaster {
     /// macOS 26 上 beginPDFPage 的 per-page MediaBox 不生效（PDFExporter 实测），
     /// 与盖章导出同策略：按显示尺寸分组写出临时文件，再由 PDFKit 按原页序合并。
     /// progress(i, total) 在后台线程回调，返回 false 可中止。
+    /// 失败抛 PDFRasterError（调用方须提示用户，不得静默）。
     static func writeRasterPDF(from data: Data, dpi: CGFloat, jpegQuality: CGFloat?,
-                               to url: URL, progress: @escaping (Int, Int) -> Bool) -> Bool {
-        guard let src = open(data), src.numberOfPages > 0 else { return false }
+                               to url: URL, progress: @escaping (Int, Int) -> Bool) throws {
+        guard let src = open(data), src.numberOfPages > 0 else { throw PDFRasterError.cannotReadSource }
         let total = src.numberOfPages
-        let tmpDir = url.deletingLastPathComponent()
         let prefix = ".pdftool-raster-\(UUID().uuidString)-"
         var stale: [URL] = []
         defer { for u in stale { try? FileManager.default.removeItem(at: u) } }
 
-        // 按显示尺寸分组（组内保持页序）
+        // 按显示尺寸分组（组内保持页序）；键保留两位小数，避免尺寸相差 <1pt 的页被并组
         var groups: [String: [Int]] = [:]
         var order: [String] = []
         for i in 0..<total {
-            guard let page = src.page(at: i + 1) else { continue }
-            let mb = page.getBoxRect(.mediaBox)
-            let rot = Int(page.rotationAngle) % 360
-            let size: CGSize
-            switch rot {
-            case 90, -270, 270, -90: size = CGSize(width: mb.height, height: mb.width)
-            default: size = mb.size
-            }
-            let key = "\(Int(size.width))x\(Int(size.height))"
+            guard let page = src.page(at: i + 1) else { throw PDFRasterError.pageUnreadable(i + 1) }
+            let key = sizeKey(displaySize(of: page))
             if groups[key] == nil { order.append(key) }
             groups[key, default: []].append(i)
         }
 
-        // 逐组写临时 PDF
+        // 逐组写临时 PDF：优先输出同目录，目录不可写（TCC 拒绝 / EPERM）时回退 App 临时目录
         var groupFiles: [String: URL] = [:]
         var done = 0
         for key in order {
             let pages = groups[key]!
             guard let firstIdx = pages.first,
-                  let meta = renderPage(src, index: firstIdx, dpi: dpi) else { continue }
-            let fileURL = tmpDir.appendingPathComponent("\(prefix)\(key).pdf")
-            stale.append(fileURL)
-            var mediaBox = CGRect(origin: .zero, size: meta.displaySize)
-            guard let ctx = CGContext(fileURL as CFURL, mediaBox: &mediaBox, nil) else { return false }
-            for i in pages {
-                guard progress(done, total) else { return false }
-                if let r = renderPage(src, index: i, dpi: dpi) {
-                    var img = r.image
-                    if let q = jpegQuality { img = jpeg(img, quality: q) ?? img }
-                    ctx.beginPDFPage(nil)
-                    ctx.draw(img, in: CGRect(origin: .zero, size: r.displaySize))
-                    ctx.endPDFPage()
+                  let meta = renderPage(src, index: firstIdx, dpi: dpi) else {
+                throw PDFRasterError.pageUnreadable((pages.first ?? 0) + 1)
+            }
+            var fileURL: URL?
+            var groupCtx: CGContext?
+            var lastAttempt = ""
+            for dir in [url.deletingLastPathComponent(), URL(fileURLWithPath: NSTemporaryDirectory())] {
+                let candidate = dir.appendingPathComponent("\(prefix)\(key).pdf")
+                var mediaBox = CGRect(origin: .zero, size: meta.displaySize)
+                if let c = CGContext(candidate as CFURL, mediaBox: &mediaBox, nil) {
+                    fileURL = candidate
+                    groupCtx = c
+                    break
                 }
+                lastAttempt = "\(dir.path) errno=\(errno)"
+            }
+            guard let ctx = groupCtx, let fURL = fileURL else {
+                throw PDFRasterError.cannotCreateContext(lastAttempt)
+            }
+            stale.append(fURL)
+            for i in pages {
+                guard progress(done, total) else { throw PDFRasterError.cancelled }
+                guard let r = renderPage(src, index: i, dpi: dpi) else {
+                    throw PDFRasterError.pageUnreadable(i + 1)
+                }
+                var img = r.image
+                if let q = jpegQuality { img = jpeg(img, quality: q) ?? img }
+                ctx.beginPDFPage(nil)
+                ctx.draw(img, in: CGRect(origin: .zero, size: r.displaySize))
+                ctx.endPDFPage()
                 done += 1
             }
             ctx.closePDF()
-            groupFiles[key] = fileURL
+            groupFiles[key] = fURL
         }
 
         // PDFKit 按原页序合并
@@ -123,28 +122,95 @@ enum PDFRaster {
         var groupDocs: [String: PDFDocument] = [:]
         var counters: [String: Int] = [:]
         for (key, f) in groupFiles {
-            if let d = PDFDocument(url: f) { groupDocs[key] = d }
+            guard let d = PDFDocument(url: f) else { throw PDFRasterError.cannotReadGroup(key) }
+            groupDocs[key] = d
         }
         for i in 0..<total {
-            guard let page = src.page(at: i + 1) else { continue }
-            let mb = page.getBoxRect(.mediaBox)
-            let rot = Int(page.rotationAngle) % 360
-            let size: CGSize
-            switch rot {
-            case 90, -270, 270, -90: size = CGSize(width: mb.height, height: mb.width)
-            default: size = mb.size
-            }
-            let key = "\(Int(size.width))x\(Int(size.height))"
-            guard let d = groupDocs[key] else { continue }
+            guard let page = src.page(at: i + 1) else { throw PDFRasterError.pageUnreadable(i + 1) }
+            let key = sizeKey(displaySize(of: page))
+            guard let d = groupDocs[key] else { throw PDFRasterError.cannotReadGroup(key) }
             let idx = counters[key, default: 0]
             counters[key] = idx + 1
-            if let p = d.page(at: idx) { merged.insert(p, at: merged.pageCount) }
+            guard let p = d.page(at: idx) else { throw PDFRasterError.pageLost(i + 1) }
+            merged.insert(p, at: merged.pageCount)
         }
-        guard let out = merged.dataRepresentation() else { return false }
-        try? FileManager.default.removeItem(at: url)
-        do { try out.write(to: url, options: .atomic) } catch { return false }
-        progress(total, total)
-        return true
+        guard merged.pageCount == total else {
+            throw PDFRasterError.pageCountMismatch(expected: total, got: merged.pageCount)
+        }
+        guard let out = merged.dataRepresentation() else { throw PDFRasterError.cannotSerialize }
+
+        // ⭐ 原子替换：先写同目录临时文件，成功后再 replaceItemAt。
+        // 原实现先 removeItem 再 write，写失败（磁盘满/权限/TCC 拒绝）时目标文件已被删且无备份。
+        try writeAtomically(out, to: url)
+        _ = progress(total, total)
+    }
+
+    /// 页面显示尺寸（已叠加 /Rotate）——转发 SealCore 公共实现
+    static func displaySize(of page: CGPDFPage) -> CGSize {
+        PageBox.rotationAndSize(of: page).size
+    }
+
+    /// 分组键：两位小数，避免 Int 截断把 <1pt 差异的页并入同组
+    static func sizeKey(_ s: CGSize) -> String {
+        PageBox.sizeKey(s)
+    }
+
+    /// 原子写盘：同目录临时文件 → replaceItemAt（目标存在）或 moveItem（目标不存在）
+    static func writeAtomically(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let tmp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        do {
+            try data.write(to: tmp, options: .atomic)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw PDFRasterError.writeFailed(url.path, error.localizedDescription)
+        }
+        do {
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw PDFRasterError.writeFailed(url.path, error.localizedDescription)
+        }
+    }
+}
+
+enum PDFRasterError: LocalizedError {
+    case cannotReadSource
+    case pageUnreadable(Int)
+    case cannotCreateContext(String)
+    case cannotReadGroup(String)
+    case pageLost(Int)
+    case pageCountMismatch(expected: Int, got: Int)
+    case cannotSerialize
+    case writeFailed(String, String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotReadSource:
+            return L("无法读取文档（可能已加密或损坏）")
+        case .pageUnreadable(let p):
+            return LF("第 %d 页读取失败，已中止以免输出缺页", p)
+        case .cannotCreateContext(let d):
+            return LF("无法创建输出 PDF（%@）", d)
+        case .cannotReadGroup(let k):
+            return LF("临时分片读取失败（%@）", k)
+        case .pageLost(let p):
+            return LF("第 %d 页合并失败，已中止以免输出缺页", p)
+        case .pageCountMismatch(let e, let g):
+            return LF("页数不一致（应为 %d 页，实得 %d 页），已中止", e, g)
+        case .cannotSerialize:
+            return L("无法生成 PDF 数据")
+        case .writeFailed(let path, let why):
+            return LF("写入失败：%@（%@）", path, why)
+        case .cancelled:
+            return L("已取消")
+        }
     }
 }
 
@@ -252,7 +318,12 @@ struct ExportToolsSheet: View {
 
     private var canRun: Bool {
         guard doc.document != nil, doc.url != nil, pageCount > 0 else { return false }
-        if kind == .encrypt { return !openPwd.isEmpty }
+        // 加密：打开密码与编辑密码至少填一项（与 runEncrypt 的校验保持一致，
+        // 原实现只认打开密码 → 只设编辑密码时按钮永远置灰）
+        if kind == .encrypt {
+            return !openPwd.trimmingCharacters(in: .whitespaces).isEmpty
+                || !ownerPwd.trimmingCharacters(in: .whitespaces).isEmpty
+        }
         return true
     }
 
@@ -326,7 +397,7 @@ struct ExportToolsSheet: View {
                 .pickerStyle(.menu).labelsHidden().frame(width: 160)
             }
             Text(LF("将为 %d 页每页生成一张图片，输出到所选文件夹（文件名形如「%@-001.png」）",
-                    pageCount, doc.url?.deletingPathExtension().lastPathComponent ?? "文档"))
+                    pageCount, doc.url?.deletingPathExtension().lastPathComponent ?? L("文档")))
                 .font(.caption).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -384,52 +455,64 @@ struct ExportToolsSheet: View {
         }
     }
 
+    /// 失败时在面板内红字提示（不自动关窗，便于用户看到原因）
+    private func fail(_ msg: String) {
+        running = false
+        progressValue = 0
+        errorText = msg
+    }
+
     // 压缩：内存文档快照 → 后台压缩 → 状态栏回报前后大小
+    // ⭐ 快照与路径字符串一律在主线程取好；后台线程只碰 Data（PDFKit 非线程安全）
     private func runCompress(_ d: PDFDocument) {
         let panel = NSSavePanel()
-        let stem = doc.url?.deletingPathExtension().lastPathComponent ?? "文档"
-        panel.directoryURL = doc.url?.deletingLastPathComponent()
+        let srcURL = doc.url
+        let stem = srcURL?.deletingPathExtension().lastPathComponent ?? L("文档")
+        panel.directoryURL = srcURL?.deletingLastPathComponent()
         panel.nameFieldStringValue = "\(stem)-\(L("压缩")).pdf"
         panel.allowedContentTypes = [.pdf]
         presentPanel(panel) {
             guard let target = panel.url else { return }
-            background { [weak doc] in
-            guard let doc else { return nil }
-            let before = srcFileSize(of: doc.url)
             let data = d.dataRepresentation() ?? Data()
-            guard !data.isEmpty else { return L("压缩失败：无法读取文档") }
-            let out: Data?
-            switch compressLevel {
-            case 0:
-                out = PDFDocument(data: data)?.dataRepresentation()   // 重写去冗余
-            default:
-                let dpi: CGFloat = compressLevel == 1 ? 200 : (compressLevel == 2 ? 150 : 96)
-                let q: CGFloat = compressLevel == 1 ? 0.85 : (compressLevel == 2 ? 0.72 : 0.55)
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("compress-\(UUID().uuidString).pdf")
-                defer { try? FileManager.default.removeItem(at: tmp) }
-                var last = 0.0
-                let ok = PDFRaster.writeRasterPDF(from: data, dpi: dpi, jpegQuality: q, to: tmp) { i, n in
-                    let v = Double(i) / Double(max(n, 1))
-                    if v - last > 0.02 || i == n {
-                        last = v
-                        DispatchQueue.main.async { self.progressValue = v }
+            let before = srcFileSize(of: srcURL)
+            let level = compressLevel
+            background {
+                guard !data.isEmpty else { return L("压缩失败：无法读取文档") }
+                let out: Data?
+                do {
+                    switch level {
+                    case 0:
+                        out = PDFDocument(data: data)?.dataRepresentation()   // 重写去冗余
+                    default:
+                        let dpi: CGFloat = level == 1 ? 200 : (level == 2 ? 150 : 96)
+                        let q: CGFloat = level == 1 ? 0.85 : (level == 2 ? 0.72 : 0.55)
+                        let tmp = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("compress-\(UUID().uuidString).pdf")
+                        defer { try? FileManager.default.removeItem(at: tmp) }
+                        var last = 0.0
+                        try PDFRaster.writeRasterPDF(from: data, dpi: dpi, jpegQuality: q, to: tmp) { i, n in
+                            let v = Double(i) / Double(max(n, 1))
+                            if v - last > 0.02 || i == n {
+                                last = v
+                                DispatchQueue.main.async { self.progressValue = v }
+                            }
+                            return true
+                        }
+                        out = try Data(contentsOf: tmp)
                     }
-                    return true
+                } catch {
+                    return LF("压缩失败：%@", LError(error))
                 }
-                out = ok ? try? Data(contentsOf: tmp) : nil
+                guard let outData = out, !outData.isEmpty else { return L("压缩失败：无法生成压缩文档") }
+                do {
+                    try PDFRaster.writeAtomically(outData, to: target)
+                } catch {
+                    return LF("写入失败，请检查目标位置是否可写（%@）", LError(error))
+                }
+                return LF("已压缩：%@（%@ → %@）", target.lastPathComponent,
+                          ByteCountFormatter.string(fromByteCount: Int64(before), countStyle: .file),
+                          ByteCountFormatter.string(fromByteCount: Int64(outData.count), countStyle: .file))
             }
-            guard let outData = out, !outData.isEmpty else { return L("压缩失败：无法生成压缩文档") }
-            do {
-                try outData.write(to: target, options: .atomic)
-            } catch {
-                return L("写入失败，请检查目标位置是否可写")
-            }
-            let after = outData.count
-            return LF("已压缩：%@（%@ → %@）", target.lastPathComponent,
-                      ByteCountFormatter.string(fromByteCount: Int64(before), countStyle: .file),
-                      ByteCountFormatter.string(fromByteCount: Int64(after), countStyle: .file))
-        } progress: { v in progressValue = v }
         }
     }
 
@@ -443,15 +526,15 @@ struct ExportToolsSheet: View {
             return
         }
         let panel = NSSavePanel()
-        let stem = doc.url?.deletingPathExtension().lastPathComponent ?? "文档"
+        let stem = doc.url?.deletingPathExtension().lastPathComponent ?? L("文档")
         panel.directoryURL = doc.url?.deletingLastPathComponent()
         panel.nameFieldStringValue = "\(stem)-\(L("加密")).pdf"
         panel.allowedContentTypes = [.pdf]
         presentPanel(panel) {
             guard let target = panel.url else { return }
-            background { [weak doc] in
-                guard let doc else { return nil }
-                let data = d.dataRepresentation() ?? Data()
+            let data = d.dataRepresentation() ?? Data()
+            background {
+                guard !data.isEmpty else { return L("加密失败：无法读取文档") }
                 guard let dd = PDFDocument(data: data) else { return L("加密失败：无法读取文档") }
                 let ok = dd.write(to: target, withOptions: [
                     .userPasswordOption: open,                      // 空 = 打开不需密码
@@ -481,27 +564,33 @@ struct ExportToolsSheet: View {
             let useJPG = imageFormat == 1
             let dpi = ExportToolsSheet.dpiTable[imageDPI]
             let ext = useJPG ? "jpg" : "png"
-            let stem = doc.url?.deletingPathExtension().lastPathComponent ?? "文档"
-            background { [weak doc] in
-                guard let doc else { return nil }
-                let data = d.dataRepresentation() ?? Data()
+            let stem = doc.url?.deletingPathExtension().lastPathComponent ?? L("文档")
+            let data = d.dataRepresentation() ?? Data()
+            background {
                 guard let src = PDFRaster.open(data), src.numberOfPages > 0 else { return L("导出失败：无法读取文档") }
-                let digits = max(String(src.numberOfPages).count, 3)
-                for i in 0..<src.numberOfPages {
-                    guard let r = PDFRaster.renderPage(src, index: i, dpi: dpi) else { continue }
+                let total = src.numberOfPages
+                let digits = max(String(total).count, 3)
+                for i in 0..<total {
+                    guard let r = PDFRaster.renderPage(src, index: i, dpi: dpi) else {
+                        return LF("导出失败：第 %d 页渲染失败", i + 1)
+                    }
                     var img = r.image
                     if useJPG { img = PDFRaster.jpeg(img, quality: 0.9) ?? img }
                     let rep = NSBitmapImageRep(cgImage: img)
                     guard let fileData = rep.representation(
                         using: useJPG ? .jpeg : .png,
-                        properties: useJPG ? [.compressionFactor: 0.9] : [:]) else { continue }
+                        properties: useJPG ? [.compressionFactor: 0.9] : [:]) else {
+                        return LF("导出失败：第 %d 页编码失败", i + 1)
+                    }
                     let url = dir.appendingPathComponent(
                         String(format: "%@-%0\(digits)d.%@", stem, i + 1, ext))
-                    do { try fileData.write(to: url) } catch { return L("写入失败，请检查目标文件夹是否可写") }
-                    let v = Double(i + 1) / Double(src.numberOfPages)
+                    do { try fileData.write(to: url) } catch {
+                        return L("写入失败，请检查目标文件夹是否可写")
+                    }
+                    let v = Double(i + 1) / Double(total)
                     DispatchQueue.main.async { self.progressValue = v }
                 }
-                return LF("已导出 %d 张图片：%@", src.numberOfPages, dir.path)
+                return LF("已导出 %d 张图片：%@", total, dir.path)
             }
         }
     }
@@ -509,26 +598,29 @@ struct ExportToolsSheet: View {
     // 图像型 PDF
     private func runImagePDF(_ d: PDFDocument) {
         let panel = NSSavePanel()
-        let stem = doc.url?.deletingPathExtension().lastPathComponent ?? "文档"
+        let stem = doc.url?.deletingPathExtension().lastPathComponent ?? L("文档")
         panel.directoryURL = doc.url?.deletingLastPathComponent()
         panel.nameFieldStringValue = "\(stem)-\(L("图像版")).pdf"
         panel.allowedContentTypes = [.pdf]
         presentPanel(panel) {
             guard let target = panel.url else { return }
             let dpi = ExportToolsSheet.dpiTable[rasterDPI]
-            background { [weak doc] in
-                guard let doc else { return nil }
-                let data = d.dataRepresentation() ?? Data()
-                var last = 0.0
-                let ok = PDFRaster.writeRasterPDF(from: data, dpi: dpi, jpegQuality: 0.9, to: target) { i, n in
-                    let v = Double(i) / Double(max(n, 1))
-                    if v - last > 0.02 || i == n {
-                        last = v
-                        DispatchQueue.main.async { self.progressValue = v }
+            let data = d.dataRepresentation() ?? Data()
+            background {
+                guard !data.isEmpty else { return L("生成失败：无法读取文档") }
+                do {
+                    var last = 0.0
+                    try PDFRaster.writeRasterPDF(from: data, dpi: dpi, jpegQuality: 0.9, to: target) { i, n in
+                        let v = Double(i) / Double(max(n, 1))
+                        if v - last > 0.02 || i == n {
+                            last = v
+                            DispatchQueue.main.async { self.progressValue = v }
+                        }
+                        return true
                     }
-                    return true
+                } catch {
+                    return LF("生成失败：%@", LError(error))
                 }
-                guard ok else { return L("生成失败：无法读取文档或写入目标位置") }
                 return LF("已生成图像型 PDF：%@", target.lastPathComponent)
             }
         }

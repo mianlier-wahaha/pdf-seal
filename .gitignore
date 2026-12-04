@@ -1,22 +1,22 @@
 .DS_Store
 .build/
 build/
-release/*
-!release/PDF骑缝章.zip
-!release/PDF骑缝章.dmg
+release/
 verify/
+archive/
+promo/out/
+tmp-verify/
+tmp-verify-revert/
+.workbuddy/
+
+# 图标中间产物（源素材 scripts/AppIcon_1024.png 必须入库，CI 才能构建）
 scripts/AppIcon.iconset/
 scripts/AppIcon.icns
-scripts/AppIcon_1024.png
+
 *.xcodeproj
 xcuserdata/
 *.log
+
+# 部署密钥不应放仓库目录
 .github-key
 .github-key.pub
-archive/
-.workbuddy/
-promo/out/
-tmp-verify/
-tmp-verify/
-tmp-verify/
-tmp-verify/

@@ -139,6 +139,8 @@ struct PagePreview: View {
     let index: Int
     let displayW: CGFloat
     @State private var thumb: NSImage?
+    /// 水印覆盖层位图（透明底，单独渲染；不与页面缩略图绑定）
+    @State private var wmLayer: NSImage?
     @State private var resizeUndoID: UUID?
 
     /// 预览页宽（pt 显示）
@@ -156,6 +158,13 @@ struct PagePreview: View {
                     .fill(.quaternary.opacity(0.3))
                     .frame(width: displayW, height: displayH)
                     .overlay { ProgressView() }
+            }
+            // ⭐ 水印独立覆盖层：拖水印滑杆只重画这一层，不再让全网格缩略图重渲染
+            if let wmLayer {
+                Image(nsImage: wmLayer)
+                    .resizable()
+                    .frame(width: displayW, height: displayH)
+                    .allowsHitTesting(false)
             }
             qifengOverlays(displayH: displayH)
             fullStampOverlays(displayH: displayH)
@@ -179,75 +188,60 @@ struct PagePreview: View {
                 NSCursor.pop()
             }
         }
-        .task(id: "\(doc.url?.absoluteString ?? "")|\(Int(displayW))|\(wmFingerprint)|\(index)") { [self] in
+        // 页面缩略图：只随文档/尺寸变化重建（与水印参数解耦）
+        .task(id: "\(doc.url?.absoluteString ?? "")|\(Int(displayW))|\(index)") { [self] in
             $thumb.wrappedValue = renderThumb(aspect: size.height / max(size.width, 1))
+        }
+        // 水印层：随水印参数变化单独重画（透明底，成本远低于整页缩略图重渲染）
+        .task(id: "\(Int(displayW))|\(index)|\(wmFingerprint)") { [self] in
+            $wmLayer.wrappedValue = renderWatermarkLayer(pageSize: size)
         }
     }
 
-    /// 水印状态指纹：任何水印参数变化都会触发缩略图重渲染（所见即所得）
+    /// 水印状态指纹：任何水印参数变化都会触发水印层重画（所见即所得）
     private var wmFingerprint: String {
         settings.watermark.isActive ? String(describing: settings.watermark) : "off"
     }
 
+    /// 渲染本页基础缩略图（不含水印）
     private func renderThumb(aspect: CGFloat) -> NSImage? {
         guard let page = doc.document?.page(at: index) else { return nil }
         let w = displayW * 2
-        let base = page.thumbnail(of: CGSize(width: w, height: w * aspect), for: .mediaBox)
-        // 水印合成：与导出共用 WatermarkRenderer，所见即所得。
-        // 页码范围过滤（1-based UI → 页索引）
+        return page.thumbnail(of: CGSize(width: w, height: w * aspect), for: .mediaBox)
+    }
+
+    /// 渲染本页水印覆盖层（透明底；与导出共用 WatermarkRenderer，所见即所得）
+    private func renderWatermarkLayer(pageSize: CGSize) -> NSImage? {
         guard let wm = settings.watermark.config(),
-              settings.watermark.allPages || (index + 1 >= min(settings.watermark.rangeStart, settings.watermark.rangeEnd)
-                                              && index + 1 <= max(settings.watermark.rangeStart, settings.watermark.rangeEnd)),
-              let tiff = base.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let src = rep.cgImage
-        else { return base }
-        let pw = src.width, ph = src.height
+              settings.watermark.allPages
+                || (index + 1 >= min(settings.watermark.rangeStart, settings.watermark.rangeEnd)
+                    && index + 1 <= max(settings.watermark.rangeStart, settings.watermark.rangeEnd))
+        else { return nil }
+        let scale: CGFloat = 2   // 与缩略图同为 2x
+        let pw = max(Int(displayW * scale), 1)
+        let ph = max(Int(displayW * scale * pageSize.height / max(pageSize.width, 1)), 1)
         guard let ctx = CGContext(data: nil, width: pw, height: ph,
                                   bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return base }
-        ctx.draw(src, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+        else { return nil }
+        ctx.clear(CGRect(x: 0, y: 0, width: pw, height: ph))
         // 位图像素坐标 → 页面 pt 坐标（水印配置全部以 pt 计）
-        let pageSize = index < doc.pageSizes.count ? doc.pageSizes[index] : CGSize(width: 595, height: 842)
-        let scale = CGFloat(pw) / max(pageSize.width, 1)
+        let k = CGFloat(pw) / max(pageSize.width, 1)
         ctx.saveGState()
-        ctx.scaleBy(x: scale, y: scale)
+        ctx.scaleBy(x: k, y: k)
         WatermarkRenderer.draw(wm, in: ctx, pageSize: pageSize)
         ctx.restoreGState()
-        guard let out = ctx.makeImage() else { return base }
-        return NSImage(cgImage: out, size: NSSize(width: CGFloat(pw) / 2, height: CGFloat(ph) / 2))
+        guard let out = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: out, size: NSSize(width: CGFloat(pw) / scale, height: CGFloat(ph) / scale))
     }
 
     /// 渲染本页上的所有骑缝章条（每条实例独立，可按页删除/恢复）
     private static func qifengConfig(for q: QifengInstance, pageCount: Int) -> QifengConfig {
-        var c = QifengConfig()
-        c.edge = q.edge
-        c.range = q.effectiveRange(pageCount: pageCount)
-        c.sizeRatio = CGFloat(q.size)
-        c.offset = CGFloat(q.offset)
-        c.firstPageLarger = q.firstPageLarger
-        c.firstPageRatio = CGFloat(q.firstPageRatio)
-        c.middleRatioEnabled = q.middleRatioEnabled
-        c.middleRatio = CGFloat(q.middleRatio)
-        return c
+        q.makeConfig(pageCount: pageCount)
     }
 
     /// 骑缝章条朝页心边缘的纸厚渐变 mask（白 = 完全可见，灰 = 按亮度衰减）
-    private static func fadeMaskShape(frac: CGFloat, edgeAlpha: CGFloat, atMaxX: Bool) -> some View {
-        let edge = Color(white: Double(max(0, min(1, edgeAlpha))))
-        let stops: [Gradient.Stop] = atMaxX
-            ? [Gradient.Stop(color: .white, location: 0),
-               Gradient.Stop(color: .white, location: max(0, 1 - frac)),
-               Gradient.Stop(color: edge, location: 1)]
-            : [Gradient.Stop(color: edge, location: 0),
-               Gradient.Stop(color: .white, location: min(1, frac)),
-               Gradient.Stop(color: .white, location: 1)]
-        return Rectangle()
-            .fill(LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing))
-    }
-
     private func qifengOverlays(displayH: CGFloat) -> some View {
         ForEach(settings.qifengStamps) { (q: QifengInstance) in
             if q.effectiveRange(pageCount: settings.pageCount).contains(index) {
