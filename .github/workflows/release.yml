@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14   # Apple Silicon macOS 构建机
+    runs-on: macos-15   # Apple Silicon 构建机（macos-14 runner 已于 2026-12 下线）
     steps:
       - name: Checkout
         uses: actions/checkout@v4
